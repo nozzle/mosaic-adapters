@@ -7,8 +7,8 @@ settings:
 catalogs:
   default:
     '@duckdb/duckdb-wasm':
-      specifier: 1.33.1-dev114.0
-      version: 1.33.1-dev114.0
+      specifier: 1.33.1-dev121.0
+      version: 1.33.1-dev121.0
     '@playwright/test':
       specifier: ^1.64.1
       version: 1.64.1
@@ -477,7 +477,7 @@ importers:
     dependencies:
       '@duckdb/duckdb-wasm':
         specifier: 'catalog:'
-        version: 1.33.1-dev114.0
+        version: 1.33.1-dev121.0
       '@testing-library/dom':
         specifier: 'catalog:'
         version: 10.4.2
@@ -651,6 +651,9 @@ packages:
 
   '@duckdb/duckdb-wasm@1.33.1-dev114.0':
     resolution: {integrity: sha512-0sk+bv9iY7GuDQ0n0BlXBO6FucZ8PPVzGswOJh6kXoGuPe0SJRc49oyn+PNcz2JNE2XmD+Wi60fRUjTloHn6bw==}
+
+  '@duckdb/duckdb-wasm@1.33.1-dev121.0':
+    resolution: {integrity: sha512-DiRkWNHT9OJCwKsqUxMrEY2Zzds6fCcXxYa5zGObQKKIObLL8ZrPbIRS11DseE96LrppHJ9IXCvTMuRVxk8bWQ==}
 
   '@emnapi/core@1.4.5':
     resolution: {integrity: sha512-XsLw1dEOpkSX/WucdqUhPWP7hDxSvZiY+fsUC14h+FtQ2Ifni4znbBt8punRX+Uj2JG/uDb8nEHVKvrVlvdZ5Q==}
@@ -2902,18 +2905,22 @@ packages:
   yuku-ast@0.19.0:
     resolution: {integrity: sha512-PyCsiScaelhxBGzL8dyeJkLqvRZycoh78R31Vrt/WqYrm0hMFoKwIw/X7Dx5mBKLWAMlV9I9HEyBOHnj2gZVyw==}
     engines: {node: '>=14.18.0'}
+    deprecated: 'Yuku is now one package with one core. Use "yuku" instead: https://yuku.fyi/javascript/. Existing installs keep working but get no more fixes.'
 
   yuku-codegen@0.19.0:
     resolution: {integrity: sha512-uymAKHjDuaP4BEpkXC/BSLz4DUEF5oArZ5AuD3888nb2miChjWSgpPdojEJxm3pjpXkgUaCRJQyNAbnMN33wHg==}
     engines: {node: '>=14.18.0'}
+    deprecated: 'Yuku is now one package with one core. Use "yuku" instead: https://yuku.fyi/javascript/. Existing installs keep working but get no more fixes.'
 
   yuku-core@0.19.0:
     resolution: {integrity: sha512-kYK9e1XdfirNhkipzW0wmMcSWcVF/CWnuugodfVYRCUwvoBefweL9HzB96OiKEhsx78V5WbUxbJqlizMX869Qg==}
     engines: {node: '>=14.18.0'}
+    deprecated: 'Yuku is now one package with one core. Use "yuku" instead: https://yuku.fyi/javascript/. Existing installs keep working but get no more fixes.'
 
   yuku-parser@0.19.0:
     resolution: {integrity: sha512-XrBh9ZiQK5mJVRxZBAvD6LwRyAYrK3MFtH3+onyuxFL5hFD44EC3QOmIC1FjTj6H2MMwq46/NAI+NZxLZPZgxg==}
     engines: {node: '>=14.18.0'}
+    deprecated: 'Yuku is now one package with one core. Use "yuku" instead: https://yuku.fyi/javascript/. Existing installs keep working but get no more fixes.'
 
   zod@4.6.7:
     resolution: {integrity: sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==}
@@ -3102,6 +3109,10 @@ snapshots:
     dependencies:
       apache-arrow: 17.0.0
       qs: 6.15.1
+
+  '@duckdb/duckdb-wasm@1.33.1-dev121.0':
+    dependencies:
+      apache-arrow: 17.0.0
 
   '@emnapi/core@1.4.5':
     dependencies:

@@ -3,7 +3,7 @@ packages:
   - examples/react/*
 
 catalog:
-  '@duckdb/duckdb-wasm': 1.33.1-dev114.0
+  '@duckdb/duckdb-wasm': 1.33.1-dev121.0
   '@playwright/test': ^1.64.1
   '@tanstack/react-store': ^0.11.2
   '@tanstack/react-table': ^9.3.1
