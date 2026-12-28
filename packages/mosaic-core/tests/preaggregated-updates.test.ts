@@ -31,6 +31,9 @@ const sportSource = { id: 'sport' } as ClauseSource;
 /** A `sport = value` clause; `undefined` removes it. */
 const sport = (value: string | undefined) => clausePoint('sport', value, { source: sportSource });
 
+const nameSource = { id: 'name' } as ClauseSource;
+const name = (value: string) => clausePoint('name', value, { source: nameSource });
+
 interface Snapshot {
   status: DataClientStatus;
   n: number | undefined;
@@ -85,7 +88,7 @@ describe.each([{ preagg: true }, { preagg: false }])(
       await expectSettled(4);
       filterBy.update(sport('run'));
       await expectSettled(2);
-      filterBy.update(clausePoint('name', 'Ed', { source: { id: 'name' } as ClauseSource }));
+      filterBy.update(name('Ed'));
       await expectSettled(1);
       filterBy.update(sport(undefined));
       await expectSettled(1);
@@ -335,13 +338,52 @@ describe('waiting for a table to build', () => {
     filterBy.update(sport('swim'));
     await settle(0);
     // The optimizer builds the client's query again to analyze it.
-    filterBy.activate(clausePoint('name', 'Ada', { source: { id: 'name' } as ClauseSource }));
+    filterBy.activate(name('Ada'));
     expect(builds).toHaveLength(2);
     await settle(0);
 
     builds[0]!.resolve();
     await settle(0);
     expect(queries).toHaveLength(2);
+    queries[1]!.resolve(4);
+    await settle(0);
+    expect(client.store.state).toMatchObject({ status: 'success', values: { n: 4 } });
+    expect(client.store.state.settled?.query).toBeNull();
+    client.destroy();
+  });
+
+  test('a change that lands as the build completes settles on the newest (maxPendingUpdates: 3)', async () => {
+    const { coordinator, filterBy, client, builds, queries } = await createHeldClient();
+    coordinator.maxPendingUpdates = 3;
+
+    filterBy.update(sport('swim'));
+    const entry = coordinator.preaggregator.entries.get(client.mosaicClient);
+    const build = entry && 'result' in entry ? entry.result : null;
+    builds[0]!.resolve();
+    // Between the build settling and the coordinator resuming the update.
+    await build;
+    filterBy.update(sport('run'));
+    await settle(0);
+    expect(queries).toHaveLength(2);
+    expect(queries[1]!.sql).toContain('run');
+    queries[1]!.resolve(2);
+    await settle(0);
+    expect(client.store.state).toMatchObject({ status: 'success', values: { n: 2 } });
+    client.destroy();
+  });
+
+  test('activating another source as the build completes does not lend its query to the answer', async () => {
+    const { coordinator, filterBy, client, builds, queries } = await createHeldClient();
+
+    filterBy.update(sport('swim'));
+    const entry = coordinator.preaggregator.entries.get(client.mosaicClient);
+    const build = entry && 'result' in entry ? entry.result : null;
+    builds[0]!.resolve();
+    await build;
+    filterBy.activate(name('Ada'));
+    await settle(0);
+    expect(queries).toHaveLength(2);
+    expect(queries[1]!.sql).toContain('preagg_1');
     queries[1]!.resolve(4);
     await settle(0);
     expect(client.store.state).toMatchObject({ status: 'success', values: { n: 4 } });
@@ -480,6 +522,48 @@ describe('falling back from a table', () => {
     },
   );
 
+  test.each([1, 3])(
+    'a change from another source during the rebuild settles on the new value (maxPendingUpdates: %i)',
+    async (maxPendingUpdates) => {
+      const { coordinator, filterBy, client, builds, queries } = await createRebuilding();
+      coordinator.maxPendingUpdates = maxPendingUpdates;
+
+      filterBy.update(name('Ada'));
+      for (let round = 0; round < 4; round += 1) {
+        await settle(0);
+        for (const build of builds) {
+          if (!build.settled) {
+            build.resolve();
+          }
+        }
+        for (const query of queries) {
+          if (!query.settled) {
+            query.resolve(query.sql.includes('Ada') ? 1 : 4);
+          }
+        }
+      }
+      await settle(0);
+      expect(queries.at(-1)!.sql).toContain('Ada');
+      expect(client.store.state).toMatchObject({ status: 'success', values: { n: 1 } });
+      client.destroy();
+    },
+  );
+
+  test('activating another source during the rebuild falls back to the client query', async () => {
+    const { filterBy, client, builds, queries } = await createRebuilding();
+
+    filterBy.activate(name('Ada'));
+    builds[1]!.resolve();
+    await settle(0);
+    expect(queries).toHaveLength(3);
+    expect(queries[2]!.sql).toContain('FROM "t"');
+    queries[2]!.resolve(4);
+    await settle(0);
+    expect(client.store.state).toMatchObject({ status: 'success', values: { n: 4 } });
+    expect(client.store.state.settled?.query).toBe(queries[2]!.sql);
+    client.destroy();
+  });
+
   test('a Param change during the rebuild settles with the new value', async () => {
     const { $min, client, builds, queries } = await createRebuilding();
 
@@ -498,7 +582,78 @@ describe('falling back from a table', () => {
   });
 });
 
+describe('a table built from older Param values', () => {
+  test('its answer never shows once the new value waits to be queried', async () => {
+    const db = await createAthletesDb();
+    const filterBy = Selection.crossfilter();
+    const $min = Param.value(0);
+    const client = createValuesClient<Totals>({
+      coordinator: db.coordinator,
+      filterBy,
+      params: { min: $min },
+      query: ({ where }) =>
+        Query.from('athletes')
+          .select({ n: count() })
+          .where(where, sql`weight >= ${$min}`),
+    });
+    const settledOn = async (n: number) => {
+      await waitFor(() => {
+        expect(client.store.state.status).toBe('success');
+        expect(Number(client.store.state.values?.n)).toBe(n);
+      });
+    };
+    await settledOn(6);
+    filterBy.update(sport('swim'));
+    await settledOn(4);
+    const log = record(client);
+
+    // The cached table was built with `$min` at 0 and counts two runners. At
+    // 70 there are none.
+    $min.update(70);
+    filterBy.update(sport('run'));
+    await settledOn(0);
+    await settle();
+
+    expect(log).toEqual([
+      { status: 'success', n: 4 },
+      { status: 'pending', n: 4 },
+      { status: 'success', n: 0 },
+    ]);
+    expect(client.store.state.settled?.query).toContain('weight >= 70');
+
+    // Later updates are answered from a table built with the new value.
+    filterBy.update(sport('swim'));
+    await settledOn(3);
+    expect(client.store.state.settled?.query).toBeNull();
+    client.destroy();
+  });
+});
+
 describe('cancellation and clearing', () => {
+  test('initialize() on a connected client keeps track of the requests in flight', async () => {
+    const { $min, client, queries, log } = await createHeldClient();
+
+    void client.refetch();
+    $min.update(70);
+    await settle(0);
+    client.mosaicClient.initialize();
+    await settle(0);
+    queries[1]!.resolve(60);
+    await settle(0);
+    expect(client.store.state.status).toBe('pending');
+
+    for (const query of queries) {
+      if (!query.settled) {
+        query.resolve(3);
+      }
+    }
+    await settle(0);
+    expect(client.store.state).toMatchObject({ status: 'success', values: { n: 3 } });
+    expect(client.store.state.settled?.query).toContain('weight >= 70');
+    expect(log.some((entry) => entry.n === 60)).toBe(false);
+    client.destroy();
+  });
+
   test("cancelling the query on the table settles with the client's own query", async () => {
     const { coordinator, filterBy, client, builds, queries, log } = await createHeldClient();
     const issued: Array<Promise<unknown>> = [];

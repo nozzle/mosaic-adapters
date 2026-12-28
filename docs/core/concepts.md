@@ -81,9 +81,11 @@ Writing Params first is harmless on coalesced clients, so it is the safe default
 
 Every trigger supersedes whatever main query was still in flight. Only the response to the **most recent** request writes `status`/data to the store; a response for an older request — whether it succeeds or fails — is dropped. (The coordinator delivers a client's results and errors in the order it issued the requests, so a failed newest request shows once the older ones have answered.) So while filter A's query is still running and filter B's query is issued, the store stays `'pending'` until B answers, rather than briefly reporting `'success'` with A's rows against B's `inputs`. A build that yields no query (`buildQuery` returns `null`) counts as the current request too: its empty payload is final and any late result is discarded. Nothing is cancelled at the connector — the older query still runs to completion in the database — the guarantee is about what the store advertises.
 
-Clients that can pre-aggregate follow Mosaic's own pacing under rapid selection changes. The coordinator keeps one selection update in flight per client (its `maxPendingUpdates` option, default `1`) and remembers only that a newer value is waiting. The client is not told about the waiting value, so while you drag a brush the store can show the answer for the value that was queried, then go back to `'pending'` for the newest one. It always ends on the newest value.
+Clients that can pre-aggregate follow Mosaic's own pacing under rapid selection changes. The coordinator keeps one selection update in flight per client (its `maxPendingUpdates` option, default `1`) and remembers only that a newer value is waiting. The client is not told about the waiting value, so while you drag a brush the store can show the answer for the value that was queried, then go back to `'pending'` for the newest one. It ends on the newest value.
 
-When the coordinator answers a selection update from a pre-aggregated table, the store is `'pending'` from the moment the table starts building. If the build or the query on the table fails, the coordinator issues the client's own query for the same update. The store stays `'pending'` until that query answers, and only its failure sets `error`.
+When the coordinator answers a selection update from a pre-aggregated table, the store is `'pending'` from the moment the table starts building. If the build or the query on the table fails, the coordinator rebuilds a table the server has dropped, or issues the client's own query for the same update. The store stays `'pending'` until one of them answers, and only a failure of the client's own query sets `error`.
+
+One upstream limitation applies here. Mosaic keeps a client's table for as long as the same clause source stays active, and a plain `selection.reset()` does not discard it. If other filters were active when the table was built, the next change from that source can still be answered with them applied. [`filterSet.batch()` and `topology.batch()`](./filter-set.md#several-writes-as-one-update-batch-opt-in) avoid this, because a batched update makes Mosaic drop the table.
 
 The guarantee also holds for a query that interpolates a live Param (``sql`… ${param}` `` anywhere in the query, or `column(param)`), which would otherwise re-render with the Param's newest value each time it is stringified. The client freezes each request at the Param values it was built with: the SQL sent to the database (on its own or merged by query consolidation), the SQL its result is cached under, `lastQuery`, and a failed request's `QueryError.sql` all keep the build-time text. A Param change can therefore never make an older request's failure or cancellation count as the newer request's. Your own query object is not modified and keeps rendering live.
 
@@ -166,7 +168,7 @@ that was already superseded is dropped like any other stale response (see
 coordinator's logger still receives the wrapped `QueryError`, as upstream does.
 
 Disconnecting a client cancels its queries, and the coordinator tells it nothing
-more: no result, no error, no log entry. Destroying a data client does that, and
+more: no result and no error. Destroying a data client does that, and
 so does a plain `coordinator.clear()`, which disconnects every client. A client
 disconnected by `clear()` is never triggered again, so it stays `'pending'`
 until it is destroyed (in React, keying the tree on the

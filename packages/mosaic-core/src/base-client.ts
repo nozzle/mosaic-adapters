@@ -1,6 +1,6 @@
 import { Store } from '@tanstack/store';
 import { makeClient } from '@uwdata/mosaic-core';
-import type { MosaicClient, QueryError, Selection, SelectionClause } from '@uwdata/mosaic-core';
+import type { MosaicClient, QueryError, Selection } from '@uwdata/mosaic-core';
 import { Query } from '@uwdata/mosaic-sql';
 import type {
   FilterExpr,
@@ -47,6 +47,22 @@ function canUseAnimationFrame(): boolean {
   return document.visibilityState !== 'hidden';
 }
 
+/** The coordinator's pre-aggregation entry for a client: a table, built or building. */
+interface TableEntry {
+  /** Settles with the current build; `null` once a build failed. */
+  readonly result: Promise<unknown> | null;
+  /** The table last built; `null` while the first build runs. */
+  readonly table: TableRefNode | null;
+}
+
+/** A main query this client built. */
+interface BuiltQuery<TInputs extends object> {
+  sql: string;
+  inputs: TInputs;
+  /** The client's pre-aggregation entry when it was built (see `#onPending`). */
+  entry: TableEntry | null;
+}
+
 /**
  * A main-query request the coordinator has issued and not answered yet: its
  * identity plus the provenance (`DataClientState.settled`) its response would
@@ -69,21 +85,11 @@ interface InflightRequest<TInputs extends object> {
 interface PreaggregatedUpdate<TInputs extends object> {
   id: number;
   inputs: TInputs;
-  /**
-   * Whether the coordinator owes the update's next request: the table build
-   * has settled, or the last request on the table failed.
-   */
-  requestDue: boolean;
-  /** The table its last request read; `null` before the first one. */
-  table: TableRefNode | null;
-}
-
-/** The coordinator's pre-aggregation of one client's query. */
-interface TableEntry {
-  /** Settles when the table is built, or the build failed. */
-  build: Promise<unknown>;
-  /** The table last built; `null` while the first build runs. */
-  table: TableRefNode | null;
+  entry: TableEntry;
+  /** True only while the coordinator resumes the update after the build. */
+  resuming: boolean;
+  /** The table its last request read, once that request has failed. */
+  failedTable: TableRefNode | null;
 }
 
 /**
@@ -171,12 +177,17 @@ export abstract class BaseDataClient<
    */
   #preaggregatedUpdate: PreaggregatedUpdate<TInputs> | null = null;
   /**
-   * SQL and inputs of a main query built in the current synchronous run,
-   * attributed to the request at the next `queryPending`. The coordinator
-   * submits a query in the same run that builds it, so a build still here a
-   * microtask later was only analyzed by the pre-aggregation optimizer.
+   * The main query last built, attributed to the request at the next
+   * `queryPending`. The coordinator submits a query in the same synchronous
+   * run that builds it, so a build is dropped a microtask later.
    */
-  #lastBuilt: { sql: string; inputs: TInputs } | null = null;
+  #lastBuilt: BuiltQuery<TInputs> | null = null;
+  /**
+   * True from a coalesced trigger until a query is built for it. An answer
+   * from a pre-aggregated table reflects the state before the trigger, so it
+   * must not become current in between.
+   */
+  #flushPending = false;
 
   /** Consumer-owned debugging metadata, held by latest-ref (`setMeta`). */
   #meta: DataClientMeta | undefined;
@@ -248,18 +259,15 @@ export abstract class BaseDataClient<
       // discards the first client before its deferred hook runs); a destroyed
       // client must not re-key adopted FilterSet clauses to its own about-to-die
       // MosaicClient, so short-circuit the hook here.
-      prepare: () => {
-        // Upstream prepares a client each time it connects, and never answers
-        // requests issued on an earlier connection.
-        this.#inflight = [];
-        this.#preaggregatedUpdate = null;
-        return Promise.resolve().then(() => {
-          if (this.#destroyed) {
-            return undefined;
-          }
-          return prepare?.();
-        });
-      },
+      prepare: prepare
+        ? () =>
+            Promise.resolve().then(() => {
+              if (this.#destroyed) {
+                return undefined;
+              }
+              return prepare();
+            })
+        : undefined,
       // Upstream types the filter as always-present, but `requestQuery()`
       // passes undefined when the active clause cross-filters this client.
       // On selection-driven updates the coordinator computes the predicate
@@ -302,7 +310,7 @@ export abstract class BaseDataClient<
           // retrying it (after rebuilding a dropped table) or by issuing the
           // client's own query, so the store keeps waiting. If a newer
           // request has replaced the update, that one is awaited instead.
-          request.update.requestDue = true;
+          request.update.failedTable = request.update.entry.table;
           return;
         }
         if (!this.#settle(request)) {
@@ -329,6 +337,7 @@ export abstract class BaseDataClient<
     // Coordinator-level observers only see the MosaicClient; the getter
     // always reads the latest `meta`, so `setMeta` needs no re-mirroring.
     mirrorClientMeta(this.#client, () => this.#meta);
+    this.#forgetRequestsOnDisconnect();
 
     if (this.#coalesceFilterBy) {
       // Withheld from the coordinator above, but still reported as the
@@ -505,6 +514,7 @@ export abstract class BaseDataClient<
       // from an older in-flight request landing before the flush fires must
       // not report success for the newer inputs (see `#settle`).
       this.#nextRequestId();
+      this.#flushPending = true;
       this.patchState({ status: 'pending' } as Partial<TState>);
     }
     if (this.#coalesceHandle !== null) {
@@ -775,6 +785,7 @@ export abstract class BaseDataClient<
       // superseded and its late result must not replace it.
       this.#nextRequestId();
       this.#lastBuilt = null;
+      this.#flushPending = false;
       this.patchState({
         inputs: this.inputs,
         lastQuery: null,
@@ -787,7 +798,7 @@ export abstract class BaseDataClient<
       return null;
     }
     const sql = String(query);
-    const built = { sql, inputs: this.inputs };
+    const built = { sql, inputs: this.inputs, entry: this.#tableEntry() };
     this.#lastBuilt = built;
     queueMicrotask(() => {
       if (this.#lastBuilt === built) {
@@ -882,38 +893,42 @@ export abstract class BaseDataClient<
    * anything (a newer request replaces it), so it must not enter `#inflight`.
    * It does supersede the requests before it: the selection has changed.
    *
-   * The two are told apart by where the update stands. A mark for a client
-   * whose update would be answered from a table opens a new update, unless the
-   * current update's next request is due. (After a failed query on a table, a
-   * retry reads a rebuilt one. A mark that still finds the failed table is a new
-   * update, which a coordinator with `maxPendingUpdates` above 1 can start
-   * during the rebuild.) The next request is then either
+   * What the call stands for follows from what happened in the same run:
    *
-   * - the query on the table (no build in this run). It answers the state the
-   *   update started from, so it keeps the update's id: an inputs or Param
-   *   change made while the table was building still supersedes it;
-   * - the client's own query, when the build or the query on the table failed.
-   *   It was just built from the latest state, like any other request.
+   * - A query was built. The optimizer builds the client's query to analyze it
+   *   and then creates the client's entry, so an entry that is newer than the
+   *   build is the start of an update. Otherwise the coordinator is submitting
+   *   the query just built (`Coordinator.requestQuery` deletes the entry, every
+   *   other path leaves it alone).
+   * - Nothing was built. The coordinator is either reading the current update's
+   *   table (right after the build, or again once it has rebuilt a table that a
+   *   query found missing) or starting an update on a table it already has.
+   *
+   * A query on the table answers the state its update started from, so it
+   * keeps the update's id: an inputs or Param change made in the meantime
+   * still supersedes it. The client's own query was just built from the latest
+   * state, so it always becomes the current request.
    */
   #onPending(): void {
     const built = this.#lastBuilt;
     this.#lastBuilt = null;
     const update = this.#preaggregatedUpdate;
     const entry = this.#tableEntry();
-    const rebuilding =
-      built === null && update !== null && update.table !== null && update.table === entry?.table;
 
-    if (entry !== null && (!update?.requestDue || rebuilding)) {
-      this.#startPreaggregatedUpdate(entry.build);
-      return;
-    }
-    if (built === null && update?.requestDue) {
-      update.requestDue = false;
-      update.table = entry?.table ?? null;
+    if (built === null && update !== null && isTableRead(update, entry)) {
+      update.resuming = false;
+      update.failedTable = null;
       this.#inflight.push({ id: update.id, sql: null, inputs: update.inputs, update });
       return;
     }
+    if (entry !== null && entry.result !== null && entry !== built?.entry) {
+      this.#startPreaggregatedUpdate(entry, entry.result);
+      return;
+    }
     this.#preaggregatedUpdate = null;
+    if (built !== null) {
+      this.#flushPending = false;
+    }
     this.#inflight.push({
       id: this.#nextRequestId(),
       sql: built?.sql ?? null,
@@ -924,43 +939,75 @@ export abstract class BaseDataClient<
   }
 
   /** Track a selection update that waits for `build` before its first request. */
-  #startPreaggregatedUpdate(build: Promise<unknown>): void {
+  #startPreaggregatedUpdate(entry: TableEntry, build: Promise<unknown>): void {
     const update: PreaggregatedUpdate<TInputs> = {
       id: this.#nextRequestId(),
       inputs: this.inputs,
-      requestDue: false,
-      table: null,
+      entry,
+      resuming: false,
+      failedTable: null,
     };
+    if (this.#flushPending) {
+      // The coalesced query stays the current request.
+      this.#nextRequestId();
+    }
     this.#preaggregatedUpdate = update;
-    // Registered before upstream awaits the same promise, so it runs first.
-    const settled = () => {
-      update.requestDue = true;
-    };
-    build.then(settled, settled);
     this.patchState({ status: 'pending' } as Partial<TState>);
+    // Last, so that nothing is queued between this wait and upstream's.
+    void this.#markResuming(update, build);
   }
 
   /**
-   * The pre-aggregated table that would answer a selection update of this
-   * client right now, built or still building, or `null` when the update would issue
-   * the client's own query. Mirrors upstream `PreAggregator.request`: the
-   * coordinator holds an entry with a build for this client, and the active
-   * clause has a source. `Coordinator.requestQuery` deletes the client's entry
-   * before it issues the client's own query, and a `Selection.reset()` keeps
-   * the entry but leaves no active clause.
+   * Flag `update` for the one microtask in which the coordinator resumes it.
+   *
+   * Upstream runs `await build.then(…, …)` right after the pending mark. This
+   * waits in the same way, registered just before it, so the flag is set in
+   * the microtask before upstream resumes and cleared in the one after. No
+   * other code can run in between and be taken for the update's request.
    */
+  async #markResuming(
+    update: PreaggregatedUpdate<TInputs>,
+    build: Promise<unknown>,
+  ): Promise<void> {
+    await build.then(
+      () => true,
+      () => false,
+    );
+    update.resuming = true;
+    this.#lastBuilt = null;
+    queueMicrotask(() => {
+      update.resuming = false;
+    });
+  }
+
+  /** The coordinator's pre-aggregation entry for this client, if it has a table. */
   #tableEntry(): TableEntry | null {
     const entry = this.#client.coordinator?.preaggregator.entries.get(this.#client);
-    if (!entry || !('result' in entry) || entry.result === null) {
+    if (!entry || !('result' in entry)) {
       return null;
     }
-    // Upstream types `active` as always present, but it is undefined once
-    // the clause that set it has been removed (`Selection.reset`).
-    const active = this.#client.filterBy?.active as SelectionClause | undefined;
-    if (!active?.source) {
-      return null;
-    }
-    return { build: entry.result, table: entry.table };
+    return entry;
+  }
+
+  /**
+   * A disconnected client gets no answer to the requests it had in flight, not
+   * even after it reconnects, so they leave `#inflight` when the coordinator
+   * lets go of the client. Upstream has no hook for that; it clears
+   * `client.coordinator`, which this observes.
+   */
+  #forgetRequestsOnDisconnect(): void {
+    const client = this.#client;
+    Object.defineProperty(client, 'coordinator', {
+      configurable: true,
+      get: () => client._coordinator,
+      set: (coordinator: MosaicClient['coordinator']) => {
+        client._coordinator = coordinator;
+        if (coordinator === null) {
+          this.#inflight = [];
+          this.#preaggregatedUpdate = null;
+        }
+      },
+    });
   }
 
   /**
@@ -1102,6 +1149,20 @@ export abstract class BaseDataClient<
     havingBy.addEventListener('value', listener);
     this.onDestroy(() => havingBy.removeEventListener('value', listener));
   }
+}
+
+/**
+ * Whether the coordinator is querying the table of `update`: for the first
+ * time after the build, or again after replacing the table that failed.
+ */
+function isTableRead(update: PreaggregatedUpdate<object>, entry: TableEntry | null): boolean {
+  if (update.resuming) {
+    return true;
+  }
+  if (update.failedTable === null || entry !== update.entry) {
+    return false;
+  }
+  return entry.table !== update.failedTable;
 }
 
 /**
