@@ -1,5 +1,109 @@
 # @nozzleio/mosaic-core
 
+## 0.14.0
+
+### Minor Changes
+
+- [#331](https://github.com/nozzle/mosaic-adapters/pull/331) [`0ae533b`](https://github.com/nozzle/mosaic-adapters/commit/0ae533bf3b71241e0670724feb808557b688d31b) Thanks [@SeanCassiere](https://github.com/SeanCassiere)! - Support Mosaic 0.36.0. The `@uwdata/mosaic-core`, `@uwdata/mosaic-sql` and `@uwdata/vgplot` peer ranges are now `>=0.36.0 <1`, so apps must upgrade Mosaic to 0.36.0 alongside this release. Mosaic 0.36 uses `@duckdb/duckdb-wasm` 1.33.1-dev136.0 in the browser.
+
+  Mosaic 0.36 changes how the coordinator schedules queries and builds pre-aggregated tables. Data clients follow the new behavior:
+
+  - **Rapid selection changes.** For clients on Mosaic's own selection path (`filterStable` left on, or `coalesceFilterBy: false`), the coordinator keeps one selection update in flight and then queries only the newest value. Several writes in one tick now cost about two queries instead of one per write on a crossfilter Selection. While you drag a brush, the store can show the answer for an intermediate value before it goes back to `'pending'` for the newest one. The coordinator's `maxPendingUpdates` option raises the limit.
+  - **Errors arrive in request order.** When the newest query fails while an older one is still running, `status` becomes `'error'` once the older one has answered, not immediately.
+  - **Pre-aggregation failures are not errors.** If building or querying a pre-aggregated table fails, the coordinator rebuilds a table the server has dropped, or issues the client's own query. The store stays `'pending'` until one of them answers, and no longer passes through `'error'`.
+  - **Siblings keep their pre-aggregated tables.** A Param, `setInputs`, `refetch()` or `invalidate()` re-query no longer discards the pre-aggregated tables of other clients on the coordinator.
+  - **Disconnected clients hear nothing.** Destroying a client or calling `coordinator.clear()` cancels its queries, and the client gets neither a result nor an error.
+  - **`selection.pending('value')` no longer waits for queries.** It resolves once the Selection has delivered its value. To wait for data, watch the client's `status`.
+  - **Custom connectors must answer `preagg` requests.** For `{ type: 'preagg', sql }`, create a table from the SELECT and resolve to `{ reference }`, its name parts. Without it, clients fall back to their own queries. A `restConnector` needs a Mosaic data server of 0.36 or newer to pre-aggregate.
+
+  `VgPlotApi` (from `useVgPlot`) now includes vgplot's new `tableRef`.
+
+- [#332](https://github.com/nozzle/mosaic-adapters/pull/332) [`9dc574c`](https://github.com/nozzle/mosaic-adapters/commit/9dc574c0400347ad07949bbea68628dfebe76905) Thanks [@SeanCassiere](https://github.com/SeanCassiere)! - **Breaking:** remove the `tableRef` and `withRecursive` helpers and the `WithRecursiveOptions` type. They were stopgaps, and `@uwdata/mosaic-sql` 0.36 has its own `tableRef` and `recursive_cte`. Import those from `@uwdata/mosaic-sql` instead. There are no aliases.
+
+  **`withRecursive` → `recursive_cte`.** The CTE is now an argument to `query.with(...)`:
+
+  ```ts
+  // Before
+  import { withRecursive } from '@nozzleio/mosaic-core';
+
+  const query = withRecursive(Query.from('t').select('n'), 't', body, { materialized: true });
+  ```
+
+  ```ts
+  // After
+  import { recursive_cte } from '@uwdata/mosaic-sql';
+
+  const query = Query.from('t')
+    .select('n')
+    .with(recursive_cte('t', body, { materialized: true }));
+  ```
+
+  - The rendered SQL is the same, including `RECURSIVE` appearing once when the query has other CTEs. `materialized` and `columnNames` mean the same, and `usingKey` is new.
+  - mosaic-sql does not export a type for the options. Where you used `WithRecursiveOptions`, write `Parameters<typeof recursive_cte>[2]`.
+  - `withRecursive` threw a `TypeError` for an empty name or a body that is not a `Query`. `recursive_cte` checks neither. An empty name reaches the database as `""`, which DuckDB rejects. Depending on its type, a body that is not a `Query` either throws when the query is rendered or renders as is (a `sql` fragment does).
+  - `columnNames` is typed `string[]`, so copy a readonly array. It is also kept by reference, and shared by clones, so do not change the array afterwards.
+  - `withRecursive` hid the body of the query's first CTE from mosaic-sql's `walk()`. `walk()` now visits every CTE body. `deepClone()` still copies the body, but a CTE node's own `clone()` is now shallow.
+
+  **`tableRef` → mosaic-sql's `tableRef`, or `new TableRefNode([...])`.** Both build the same node and SQL as before:
+
+  ```ts
+  // Before
+  import { tableRef } from '@nozzleio/mosaic-core';
+
+  const events = tableRef('main', 'events');
+  ```
+
+  ```ts
+  // After, when you know the names
+  import { TableRefNode } from '@uwdata/mosaic-sql';
+
+  const events = new TableRefNode(['main', 'events']);
+  ```
+
+  ```ts
+  // After, when the names are built at runtime
+  import { tableRef } from '@uwdata/mosaic-sql';
+
+  const events = tableRef(names);
+  if (events === undefined) {
+    throw new Error('Expected at least one table name.');
+  }
+  ```
+
+  - Our `tableRef` threw for an empty list. mosaic-sql's returns `undefined` and is typed `TableRefNode | undefined`. `Query.from()` and a client's `query` / `from` do not accept `undefined`, so strict TypeScript needs the check even for fixed names.
+  - Our `tableRef` threw for an empty or missing name. mosaic-sql's keeps an empty name (`tableRef('main', '')` renders `"main".""`, which DuckDB rejects) and drops `null` and `undefined`. Check names that may be missing: `tableRef(schema, 'events')` with an undefined `schema` silently reads `"events"` from the default schema.
+  - It takes `string` and `string[]` arguments, so copy a readonly array: `tableRef([...names])`.
+
+- [#337](https://github.com/nozzle/mosaic-adapters/pull/337) [`bd33bed`](https://github.com/nozzle/mosaic-adapters/commit/bd33bedaa130769487ca74ce8a34499fe757c086) Thanks [@SeanCassiere](https://github.com/SeanCassiere)! - **Breaking:** remove the `selectStarExclude` helper. It was a stopgap, and `@uwdata/mosaic-sql` has its own `star(null, { exclude })`. Import `star` from `@uwdata/mosaic-sql` instead. There is no alias.
+
+  ```ts
+  // Before
+  import { selectStarExclude } from '@nozzleio/mosaic-core';
+  import { Query } from '@uwdata/mosaic-sql';
+
+  const query = selectStarExclude(Query.from('events'), ['payload', 'raw']);
+  ```
+
+  ```ts
+  // After
+  import { Query, star } from '@uwdata/mosaic-sql';
+
+  const query = Query.from('events').select(star(null, { exclude: ['payload', 'raw'] }));
+  ```
+
+  Both render `SELECT * EXCLUDE ("payload", "raw") FROM "events"`, change the query in place and return it, and can be pre-aggregated the same way. An empty list still selects a plain `*`. These cases differ:
+
+  - **Several stars in one query.** With a non-empty list, `selectStarExclude` always added another star. With `star`, a later `select(star(...))` or `select('*')` replaces the stars from earlier `select()` calls. With `.select(star(null, { exclude: ['a'] })).select(star(null, { exclude: ['b'] }))`, column `a` is selected again. List every excluded column in one `star`. To keep both stars, give one its own key: `.select({ rest: star(null, { exclude: ['a'] }) })`. The key is not rendered. A column you named `*` yourself (`select({ '*': expr })`) is replaced in the same way.
+  - **A column named `*`.** `selectStarExclude(query, ['*'])` rendered `EXCLUDE ("*")`. `star` renders `EXCLUDE (*)`, which DuckDB rejects, and mosaic-sql has no typed way to quote that name in `exclude`. To leave the column out, use `query.select(columns(lambda('c', (c) => neq(c, literal('*')))))`, with all four functions from `@uwdata/mosaic-sql`. It returns the same columns, but clients that read through it are not pre-aggregated.
+  - **Invalid names.** `selectStarExclude` threw a `TypeError` for a name that was empty or not a string. `star` checks neither. An empty name reaches the database as `""`, which DuckDB rejects, and `undefined` or `null` throws when the query is rendered.
+  - **Readonly arrays.** `exclude` is typed as a mutable array, so copy a readonly one: `exclude: [...names]`.
+
+### Patch Changes
+
+- [#335](https://github.com/nozzle/mosaic-adapters/pull/335) [`40e5ef2`](https://github.com/nozzle/mosaic-adapters/commit/40e5ef2eab31f682f4f77c9bec51a94a0287499b) Thanks [@SeanCassiere](https://github.com/SeanCassiere)! - Update the TanStack Store runtime dependencies to the versions TanStack Table 9.3.8 uses: `@tanstack/store` `^0.11.3` in `@nozzleio/mosaic-core` and `@tanstack/react-store` `^0.11.4` in `@nozzleio/react-mosaic`.
+
+  Packages are now built with TypeScript 7.1 and tsdown 0.23.11. Declaration files no longer reference source maps that were never published. Public APIs and peer dependency ranges are unchanged.
+
 ## 0.13.0
 
 ### Minor Changes
