@@ -1,28 +1,29 @@
 /**
- * The mosaic-sql gap helpers (`selectStarExclude`, `sqlFromParts`,
- * `andOrTrue`) depend on mosaic-sql behaviour that is not all public API, so
- * the tests pin the exact SQL a helper renders. A mosaic-sql upgrade that
- * changes that behaviour fails here. The "upstream gaps" block pins the
- * mosaic-sql behaviour each helper exists for; a failure there is the cue to
- * remove the helper.
+ * The mosaic-sql gap helpers (`sqlFromParts`, `andOrTrue`). The tests pin the
+ * exact SQL a helper renders, so a mosaic-sql upgrade that changes it fails
+ * here. The "upstream gaps" block pins the mosaic-sql behaviour each helper
+ * exists for; a failure there is the cue to remove the helper.
+ *
+ * The "star exclusion" block covers what our clients and docs rely on from
+ * mosaic-sql's own `star(null, { exclude })`.
  */
 import { createAthletesDb } from '@nozzleio/test-support/duckdb';
 import type { TestDb } from '@nozzleio/test-support/duckdb';
 import { MosaicClient, Param, Selection, clausePoint } from '@uwdata/mosaic-core';
-import * as mSql from '@uwdata/mosaic-sql';
 import {
   FragmentNode,
   Query,
-  StarNode,
   and,
   asc,
   column,
+  columns,
   count,
   cte,
-  deepClone,
   eq,
   isNull,
+  lambda,
   literal,
+  neq,
   not,
   sql,
   star,
@@ -30,7 +31,7 @@ import {
 import type { ExprNode, FilterExpr, SelectQuery } from '@uwdata/mosaic-sql';
 import { beforeEach, describe, expect, expectTypeOf, test } from 'vitest';
 
-import { andOrTrue, selectStarExclude, sqlFromParts, toResultRows } from '../src/index';
+import { andOrTrue, sqlFromParts, toResultRows } from '../src/index';
 import type { SqlTemplateValue } from '../src/index';
 
 let db: TestDb;
@@ -57,71 +58,61 @@ async function rows(query: Query | string): Promise<Array<Record<string, unknown
   return toResultRows(await db.coordinator.query(query, { cache: false }));
 }
 
-describe('selectStarExclude', () => {
-  test('renders * EXCLUDE (…) with quoted names and runs on DuckDB', async () => {
-    const query = selectStarExclude(Query.from('athletes'), ['name', 'weight']).orderby(asc('id'));
+describe('star exclusion', () => {
+  test('selects every column except the excluded ones', async () => {
+    const query = Query.from('athletes')
+      .select({ heavy: sql`weight > 75` }, star(null, { exclude: ['name', 'weight'] }))
+      .orderby(asc('id'));
 
     expect(String(query)).toBe(
-      'SELECT * EXCLUDE ("name", "weight") FROM "athletes" ORDER BY "id" ASC',
+      'SELECT weight > 75 AS "heavy", * EXCLUDE ("name", "weight") FROM "athletes" ORDER BY "id" ASC',
     );
-    expect((await rows(query))[0]).toEqual({ id: 1, sport: 'swim' });
+    expect((await rows(query))[0]).toEqual({ heavy: false, id: 1, sport: 'swim' });
   });
 
-  test('appends to the SELECT list and returns the same query', async () => {
-    const query = Query.from('athletes').select({ heavy: sql`weight > 75` });
-    const result = selectStarExclude(query, ['name', 'weight', 'sport']).orderby(asc('id'));
+  test('a later star replaces an earlier one unless it has its own key', () => {
+    const exclude = (name: string) => star(null, { exclude: [name] });
 
-    expect(result).toBe(query);
-    expectTypeOf(result).toEqualTypeOf<SelectQuery>();
-    expect(String(query)).toBe(
-      'SELECT weight > 75 AS "heavy", * EXCLUDE ("name", "weight", "sport") FROM "athletes" ORDER BY "id" ASC',
+    // The second call wins, so "a" is selected again.
+    expect(String(Query.from('t').select(exclude('a')).select(exclude('b')))).toBe(
+      'SELECT * EXCLUDE ("b") FROM "t"',
     );
-    expect((await rows(query))[3]).toEqual({ heavy: true, id: 4 });
+    expect(
+      String(
+        Query.from('t')
+          .select('*')
+          .select({ rest: exclude('a') }),
+      ),
+    ).toBe('SELECT *, * EXCLUDE ("a") FROM "t"');
   });
 
-  test('escapes double quotes inside a column name', () => {
-    expect(String(selectStarExclude(Query.from('t'), ['we"ird']))).toBe(
-      'SELECT * EXCLUDE ("we""ird") FROM "t"',
-    );
-  });
+  // `star()` renders an excluded `*` as the bare wildcard, which DuckDB
+  // rejects. The docs point to `columns()` for a column with that name.
+  test('columns() leaves out a column named "*", without pre-aggregation', async () => {
+    await db.coordinator.exec('CREATE TABLE starred AS SELECT 1 AS "*", 2 AS b');
+    expect(String(star(null, { exclude: ['*'] }))).toBe('* EXCLUDE (*)');
 
-  test('quotes a column named "*" as an identifier, not a wildcard', async () => {
-    const source = Query.select({ '*': literal(1), b: literal(2) });
-    const query = selectStarExclude(Query.from(source), ['*']);
+    const named = Query.from('starred').select(columns(lambda('c', (c) => neq(c, literal('*')))));
+    expect(await rows(named)).toEqual([{ b: 2 }]);
 
-    expect(String(query)).toBe('SELECT * EXCLUDE ("*") FROM (SELECT 1 AS "*", 2 AS "b")');
-    expect(await rows(query)).toEqual([{ b: 2 }]);
-  });
-
-  test('an empty exclusion list selects a plain star', () => {
-    expect(String(selectStarExclude(Query.from('t'), []))).toBe('SELECT * FROM "t"');
-  });
-
-  test("appends mosaic-sql's own star node", () => {
-    const columns = ['name', 'weight'];
-    const query = selectStarExclude(Query.from('athletes'), columns);
-    const expr = query._select[0]?.expr;
-    if (!(expr instanceof StarNode)) {
-      throw new Error(`expected a StarNode, received ${String(expr)}`);
-    }
-
-    expect(expr.exclude.map((ref) => ref.column)).toEqual(['name', 'weight']);
-    expect(String(expr)).toBe(String(star(null, { exclude: columns })));
-  });
-
-  test('does not de-duplicate against other stars', () => {
-    const before = selectStarExclude(Query.from('t').select('*'), ['a']);
-    expect(String(before)).toBe('SELECT *, * EXCLUDE ("a") FROM "t"');
-
-    const after = selectStarExclude(Query.from('t'), ['a']).select('*');
-    expect(String(after)).toBe('SELECT * EXCLUDE ("a"), * FROM "t"');
+    const preaggregate = (source: SelectQuery) => {
+      const selection = Selection.crossfilter();
+      const client = new QueryClient(selection, (filter) =>
+        Query.from(source).select({ n: count() }).where(filter),
+      );
+      const clause = clausePoint('b', 2, { source: {} });
+      return db.coordinator.preaggregator.request(client, selection, clause);
+    };
+    // Lineage reads "b" through a star, but not through the lambda.
+    expect(preaggregate(Query.from('starred').select(star()))).not.toBeNull();
+    expect(preaggregate(named)).toBeNull();
   });
 
   test.each([
     {
       via: 'FROM subquery',
       build: (filter: FilterExpr) =>
-        Query.from(selectStarExclude(Query.from('athletes'), ['name']))
+        Query.from(Query.from('athletes').select(star(null, { exclude: ['name'] })))
           .select({ weight: 'weight', n: count() })
           .groupby('weight')
           .where(filter),
@@ -130,7 +121,7 @@ describe('selectStarExclude', () => {
       via: 'CTE',
       build: (filter: FilterExpr) =>
         Query.from('src')
-          .with(cte('src', selectStarExclude(Query.from('athletes'), ['name'])))
+          .with(cte('src', Query.from('athletes').select(star(null, { exclude: ['name'] }))))
           .select({ weight: 'weight', n: count() })
           .groupby('weight')
           .where(filter),
@@ -165,7 +156,7 @@ describe('selectStarExclude', () => {
     const selection = Selection.crossfilter();
     const clause = clausePoint('sport', 'swim', { source: {} });
     const client = new QueryClient(selection, (filter) =>
-      Query.from(selectStarExclude(Query.from('athletes'), ['sport']))
+      Query.from(Query.from('athletes').select(star(null, { exclude: ['sport'] })))
         .select({ weight: 'weight', n: count() })
         .groupby('weight')
         .where(filter),
@@ -185,55 +176,6 @@ describe('selectStarExclude', () => {
     const optimized = await rows(Query.from(info.query(clause)).select('*'));
     expect(optimized.length).toBeGreaterThan(0);
     await expect(rows(client.query(clause.predicate ?? []))).rejects.toThrow(/Binder Error/);
-  });
-
-  test('an excluded "*" survives deepClone and walk, and pre-aggregates', async () => {
-    await db.coordinator.exec('CREATE TABLE starred AS SELECT "name" AS "*", * FROM athletes');
-    const sub = selectStarExclude(Query.from('starred'), ['*']);
-
-    const copy = deepClone(sub);
-    expect(String(copy)).toBe('SELECT * EXCLUDE ("*") FROM "starred"');
-    const excluded: Array<string> = [];
-    mSql.walk(copy, (node) => {
-      if (
-        node instanceof mSql.ColumnNameRefNode &&
-        node.column === '*' &&
-        !(node instanceof StarNode)
-      ) {
-        excluded.push(String(node));
-      }
-    });
-    expect(excluded).toEqual(['"*"']);
-
-    // Lineage reads "sport" through the star; the excluded "*" does not
-    // shadow it.
-    const selection = Selection.crossfilter();
-    const clause = clausePoint('sport', 'swim', { source: {} });
-    const client = new QueryClient(selection, (filter) =>
-      Query.from(selectStarExclude(Query.from('starred'), ['*']))
-        .select({ weight: 'weight', n: count() })
-        .groupby('weight')
-        .where(filter),
-    );
-    const info = db.coordinator.preaggregator.request(client, selection, clause);
-    if (info === null || !('create' in info)) {
-      throw new Error(`expected pre-aggregation info, received ${String(info)}`);
-    }
-    expect(String(info.create)).toContain('SELECT * EXCLUDE ("*") FROM "starred"');
-    await info.result;
-
-    const optimized = await rows(Query.from(info.query(clause)).select('*').orderby(asc('weight')));
-    const direct = await rows(
-      Query.from(client.query(clause.predicate ?? []))
-        .select('*')
-        .orderby(asc('weight')),
-    );
-    expect(optimized).toEqual(direct);
-    expect(direct.length).toBeGreaterThan(0);
-  });
-
-  test('rejects an empty column name', () => {
-    expect(() => selectStarExclude(Query.from('t'), ['a', ''])).toThrow(TypeError);
   });
 });
 
@@ -332,19 +274,5 @@ describe('upstream gaps', () => {
     const parts = ['TRUE'];
     // @ts-expect-error a plain string array is not a TemplateStringsArray
     expect(String(sql(parts))).toBe('TRUE');
-  });
-
-  // `selectStarExclude` passes an excluded `*` as a custom node for this.
-  test('mosaic-sql renders an excluded column named * as the bare wildcard', () => {
-    expect(String(star(null, { exclude: ['*'] }))).toBe('* EXCLUDE (*)');
-  });
-
-  // `selectStarExclude` appends its star directly instead of going through
-  // `select()`, which keys a star clause as `*` and so replaces an earlier one.
-  test("mosaic-sql's select() de-duplicates star clauses", () => {
-    const query = Query.from('t')
-      .select('*')
-      .select(star(null, { exclude: ['a'] }));
-    expect(String(query)).toBe('SELECT * EXCLUDE ("a") FROM "t"');
   });
 });

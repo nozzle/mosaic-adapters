@@ -40,7 +40,7 @@ export {
   escapeSqlLikePattern,
 } from './sql-access';
 
-export { andOrTrue, selectStarExclude, sqlFromParts } from './sql-helpers';
+export { andOrTrue, sqlFromParts } from './sql-helpers';
 export type { SqlTemplateValue } from './sql-helpers';
 
 export { isSameQuerySource } from './query-source';

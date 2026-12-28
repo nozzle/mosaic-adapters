@@ -1,31 +1,15 @@
 # mosaic-sql helpers (temporary)
 
-`@uwdata/mosaic-sql`'s public API is missing a few query-building pieces. Without them, apps write to private query fields or cast types, and that code breaks whenever mosaic-sql changes its internals. `@nozzleio/mosaic-core` (and `@nozzleio/react-mosaic`, which re-exports it) ships small typed helpers for these gaps instead.
+`@uwdata/mosaic-sql`'s public API is missing a few query-building pieces. Without them, apps cast types or special-case empty conjunctions. `@nozzleio/mosaic-core` (and `@nozzleio/react-mosaic`, which re-exports it) ships small typed helpers for these gaps instead.
 
-**These helpers are temporary.** Each one is removed once mosaic-sql ships the equivalent. `selectStarExclude` builds its clause with mosaic-sql's own `star()` and only adds append-without-de-duplication (and quoting for a column named `*`) on top. It depends on a mosaic-sql internal (`_select`), so the package's tests pin the exact SQL each one renders. A mosaic-sql upgrade that changes the result fails the tests instead of breaking your queries.
+**These helpers are temporary.** Each one is removed once mosaic-sql ships the equivalent. The package's tests pin the exact SQL each one renders, so a mosaic-sql upgrade that changes the result fails the tests instead of breaking your queries.
 
-| Helper                              | Gap it covers                                    | Renders                                 |
-| ----------------------------------- | ------------------------------------------------ | --------------------------------------- |
-| `selectStarExclude(query, columns)` | Star `EXCLUDE` without `select()` de-duplication | `SELECT * EXCLUDE ("a", "b")`           |
-| `sqlFromParts(strings, ...values)`  | `sql` only accepts a `TemplateStringsArray`      | Same as the `sql` tag                   |
-| `andOrTrue(...clauses)`             | `and()` with no clauses renders an empty string  | `TRUE` when empty, otherwise like `and` |
+| Helper                             | Gap it covers                                   | Renders                                 |
+| ---------------------------------- | ----------------------------------------------- | --------------------------------------- |
+| `sqlFromParts(strings, ...values)` | `sql` only accepts a `TemplateStringsArray`     | Same as the `sql` tag                   |
+| `andOrTrue(...clauses)`            | `and()` with no clauses renders an empty string | `TRUE` when empty, otherwise like `and` |
 
-For a recursive CTE or a schema-qualified table, use mosaic-sql directly. [Recursive CTEs and table references](#recursive-ctes-and-table-references) shows both with a client.
-
-## `selectStarExclude`
-
-```ts
-selectStarExclude(Query.from('events'), ['payload', 'raw']);
-// SELECT * EXCLUDE ("payload", "raw") FROM "events"
-```
-
-- The clause is appended to the SELECT list, like `query.select()`. The query is mutated and returned.
-- Every name is quoted as an identifier, including `*`: `['*']` excludes a column literally named `*` and renders `EXCLUDE ("*")`. DuckDB rejects a name that is not in the FROM clause.
-- Call it once per query. Unlike `query.select()`, it does not de-duplicate against earlier SELECT entries, so a second call (or a later `select('*')`) adds another star and repeats those columns.
-- An empty list appends a plain `*`.
-- The clause is mosaic-sql's `star(null, { exclude: columns })`, appended with an empty alias. An excluded `*` is the exception: mosaic-sql renders it as the bare wildcard, so the helper passes it as a custom node that renders `"*"`. `query.select(star(…))` keys a star as `*`, so it replaces an earlier `select('*')` and is replaced by a later one; this helper keeps both.
-- Like any mosaic-sql star, the clause takes part in pre-aggregation: a client that reads columns through a `* EXCLUDE` subquery or CTE can be pre-aggregated, with the same limits as any other query (see [nested top-k](./rows-client.md#grouped-queries-and-filterstable)).
-- Mosaic's lineage resolves a column through the star unless it is excluded. When the active clause filters on an excluded column, the pre-aggregator appends that column to the subquery's SELECT list (`SELECT * EXCLUDE ("sport"), "sport" FROM …`). The optimized query then returns rows, while the same query on the standard path fails with a DuckDB Binder Error because the subquery does not output the column. Do not rely on this: the standard path fails whenever its predicate still references the excluded column — with `filterStable: false`, when a clause on that column cannot be pre-aggregated, or when the client first queries while the clause is already active.
+For `* EXCLUDE`, a recursive CTE or a schema-qualified table, [use mosaic-sql directly](#using-mosaic-sql-directly).
 
 ## `sqlFromParts`
 
@@ -63,9 +47,30 @@ The name is deliberately not `and`, so importing it never shadows mosaic-sql's o
 
 mosaic-sql's `and()` with no clauses renders `''`. `query.where()` skips empty predicates, so that case is safe there. Anywhere else (`not(…)`, a `CASE WHEN`, a `sql` template) an empty `and()` produces broken SQL. `andOrTrue` returns `TRUE` instead, which is the identity for AND. Null clauses are dropped, as `and()` drops them. Only top-level emptiness is detected. A nested empty `and()` / `or()` passed as a clause still renders empty, and an empty OR is not dropped because it is not neutral.
 
-## Recursive CTEs and table references
+## Using mosaic-sql directly
 
-mosaic-sql covers these itself, so this package has no helper for them. Pass `recursive_cte(name, query, options?)` to `query.with(…)`:
+mosaic-sql covers these itself, so this package has no helper for them.
+
+### Excluding columns
+
+Pass `star(null, { exclude })` to `query.select(…)`:
+
+```ts
+import { Query, star } from '@uwdata/mosaic-sql';
+
+Query.from('events').select(star(null, { exclude: ['payload', 'raw'] }));
+// SELECT * EXCLUDE ("payload", "raw") FROM "events"
+```
+
+- List every excluded column in one `star(…)`. A later `select(star(…))` or `select('*')` replaces the stars from earlier `select()` calls, so the columns they excluded come back. To keep both, give one its own key: `select({ rest: star(…) })`. The key is not rendered.
+- DuckDB rejects an excluded name that is empty, repeated, or not in the FROM clause.
+- `exclude: ['*']` does not exclude a column named `*`: it renders `EXCLUDE (*)`, which DuckDB rejects. Use `select(columns(lambda('c', (c) => neq(c, literal('*')))))` instead. A client that reads through that expression uses the standard query path.
+- A client that reads columns through a `* EXCLUDE` subquery or CTE can be pre-aggregated, with the same limits as any other query (see [nested top-k](./rows-client.md#grouped-queries-and-filterstable)).
+- Do not filter on an excluded column from outside the subquery or CTE. The standard query fails with a DuckDB Binder Error, because the subquery does not output the column. The pre-aggregated query can still return rows, because Mosaic appends the active clause's column to the subquery (`SELECT * EXCLUDE ("sport"), "sport" FROM …`). Do not rely on that: the standard query runs with `filterStable: false`, when a clause on that column cannot be pre-aggregated, or when the client first queries while the clause is already active.
+
+### Recursive CTEs
+
+Pass `recursive_cte(name, query, options?)` to `query.with(…)`:
 
 ```ts
 import { createRowsClient } from '@nozzleio/mosaic-core';
@@ -90,7 +95,9 @@ const counter = createRowsClient({
 
 A client can be pre-aggregated through a CTE whose body only reads one base table. A CTE that reads itself has no single base table, so those clients use the standard query path.
 
-For a schema-qualified table, pass a `TableRefNode`:
+### Schema-qualified tables
+
+Pass a `TableRefNode`:
 
 ```ts
 import { createRowsClient } from '@nozzleio/mosaic-core';
