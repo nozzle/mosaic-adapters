@@ -360,8 +360,8 @@ publish as one update:
 - **Clear All** in the active-filter bar (`src/chrome/clear-all.ts`) runs
   `topology.reset()` inside a batch. Unbatched, every cleared clause (each spec
   on each target, plus the volume brush) is its own update of the crossfilter
-  `page` context, so every page widget re-queries once per clause and briefly
-  shows combinations nobody asked for. Batched, each Selection emits once and
+  `page` context, so a page widget can first query, and briefly show, a
+  combination nobody asked for. Batched, each Selection emits once and
   `activeClauses` refreshes once. Variables are Mosaic Params,
   which a batch never defers; they reset as before.
 - **URL hydration** (`hydrateFilterSet` in

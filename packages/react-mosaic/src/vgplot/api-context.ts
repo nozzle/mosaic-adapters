@@ -11,13 +11,15 @@ type VgPlotModule = typeof vgplot;
  * vgplot's internal `api.js` (marks, attributes, interactors, legends, inputs,
  * layout, SQL helpers, `Param`/`Selection`, …); the package entry adds these
  * on top, and the context overrides `coordinator` with a bound getter.
- * Verified against @uwdata/vgplot v0.35.0 (`src/index.js`, `src/context.js`).
+ * Verified against @uwdata/vgplot v0.36.0 (`src/index.js`, `src/context.ts`).
  */
 type ModuleOnlyExport =
   | 'Coordinator'
   | 'MosaicClient'
   | 'RestConnector'
   | 'DuckDBWASMConnector'
+  | 'ClickHouseConnector'
+  | 'clickHouseCodeGenerator'
   | 'restConnector'
   | 'wasmConnector'
   | 'namedPlots'
@@ -43,8 +45,9 @@ export interface VgPlotApiContext {
 
 /**
  * A typed vgplot API context, as returned by `createAPIContext({ coordinator })`
- * (which upstream types as `any`). It is the vgplot namespace with its
- * context-sensitive calls bound to {@link VgPlotApiContext.coordinator}.
+ * (whose upstream type also admits any other key, for extensions). It is the
+ * vgplot namespace with its context-sensitive calls bound to
+ * {@link VgPlotApiContext.coordinator}.
  *
  * Call its functions as methods — `api.plot(...)`, not a destructured
  * `const { plot } = api` — because vgplot resolves the context from `this`; a

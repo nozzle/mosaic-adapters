@@ -4,8 +4,8 @@
  *
  * - **Clear All** (`clearAllFilters`): `topology.reset()` clears every spec on
  *   every target plus the volume brush. Batched, a client filtered by the
- *   crossfilter `page` context re-queries once instead of once per cleared
- *   clause.
+ *   crossfilter `page` context re-queries once, for the final state. Without
+ *   the batch it first queries a state with only some clauses cleared.
  * - **URL hydration** (`hydrateFilterSet`): a shared link replays several specs
  *   in URL order. Batched, a metric threshold replayed before its siblings
  *   ships its membership subquery with their clauses straight away instead of
@@ -184,14 +184,16 @@ describe('Clear All', () => {
     return result;
   }
 
-  test('unbatched, the page client re-queries once per cleared clause', async () => {
+  test('unbatched, the page client also queries a partly cleared state', async () => {
     const result = await clearWith((topology) => {
       topology.reset();
     });
 
-    // The brush, the two `where` specs and the threshold's membership clause:
-    // each cleared clause is its own round on the crossfilter page context.
-    expect(result.rounds).toBe(4);
+    // Four clauses are cleared: the brush, the two `where` specs and the
+    // threshold's membership clause. The first one queries right away; the
+    // coordinator holds the others back until that query has answered, then
+    // queries the final state.
+    expect(result.rounds).toBe(2);
     expect(result.refreshes).toBeGreaterThan(1);
   });
 

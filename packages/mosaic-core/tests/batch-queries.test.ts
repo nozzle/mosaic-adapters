@@ -75,27 +75,46 @@ async function ready(totals: TotalsClient): Promise<number> {
 }
 
 describe('request rounds', () => {
-  // Three writes that each change the result. Without a batch, a crossfilter
-  // target runs one round per write (its dispatch queue keeps one entry per
-  // clause source); an intersect target collapses to two (the first write
-  // runs immediately, the queue keeps only the latest value). Batched, both
-  // run exactly one.
+  // Three writes that each change the result. Without a batch, a client on
+  // upstream's selection path runs two rounds: the first write queries
+  // immediately, and the coordinator holds later values back while that query
+  // is in flight (`maxPendingUpdates`, default 1), then queries the newest one.
+  // Batched, it runs exactly one.
   const writes = (tx: { set: (spec: FilterSpec) => void }): void => {
     tx.set(pointSpec('sport', 'sport', 'swim'));
     tx.set(pointSpec('name', 'name', 'Ada'));
     tx.set(pointSpec('id', 'id', '1'));
   };
 
-  test.each([
-    { type: 'crossfilter' as const, unbatched: 3 },
-    { type: 'intersect' as const, unbatched: 2 },
-  ])('$type target: unbatched writes cost $unbatched rounds', async ({ type, unbatched }) => {
+  test.each(['crossfilter', 'intersect'] as const)(
+    '%s target: unbatched writes cost two rounds',
+    async (type) => {
+      db.coordinator.preaggregator.enabled = false;
+      const $where = type === 'crossfilter' ? Selection.crossfilter() : Selection.intersect();
+      const set = createFilterSet({ targets: { where: $where } });
+      const totals = connectTotals($where);
+      const before = await ready(totals);
+      const connectorBefore = db.connectorQueries.length;
+
+      writes(set);
+
+      await waitFor(() => {
+        expect(lastTotal(totals)).toBe(1);
+      });
+      await settle();
+      expect(totals.queries().length - before).toBe(2);
+      expect(db.connectorQueries.length - connectorBefore).toBe(2);
+      set.destroy();
+    },
+  );
+
+  test('a coordinator that allows more pending updates runs one round per crossfilter write', async () => {
     db.coordinator.preaggregator.enabled = false;
-    const $where = type === 'crossfilter' ? Selection.crossfilter() : Selection.intersect();
+    db.coordinator.maxPendingUpdates = 3;
+    const $where = Selection.crossfilter();
     const set = createFilterSet({ targets: { where: $where } });
     const totals = connectTotals($where);
     const before = await ready(totals);
-    const connectorBefore = db.connectorQueries.length;
 
     writes(set);
 
@@ -103,8 +122,7 @@ describe('request rounds', () => {
       expect(lastTotal(totals)).toBe(1);
     });
     await settle();
-    expect(totals.queries().length - before).toBe(unbatched);
-    expect(db.connectorQueries.length - connectorBefore).toBe(unbatched);
+    expect(totals.queries().length - before).toBe(3);
     set.destroy();
   });
 

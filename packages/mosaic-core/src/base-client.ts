@@ -1,13 +1,18 @@
 import { Store } from '@tanstack/store';
-import { makeClient, throttle } from '@uwdata/mosaic-core';
+import { makeClient } from '@uwdata/mosaic-core';
 import type { MosaicClient, QueryError, Selection, SelectionClause } from '@uwdata/mosaic-core';
 import { Query } from '@uwdata/mosaic-sql';
-import type { FilterExpr, Query as MosaicQuery, SelectQuery } from '@uwdata/mosaic-sql';
+import type {
+  FilterExpr,
+  Query as MosaicQuery,
+  SelectQuery,
+  TableRefNode,
+} from '@uwdata/mosaic-sql';
 
 import { mirrorClientMeta } from './client-meta';
 import type { DataClientMeta } from './client-meta';
 import { isDevelopment } from './dev';
-import { freezeQuerySql } from './freeze-query';
+import { freezeQueryParams } from './freeze-query';
 import { isQueryCancellation } from './query-error';
 import { assertQuerySource, dottedTableNameWarning, isDottedTableName } from './query-source';
 import { createSkipProjectedSelection } from './skip-projection';
@@ -43,16 +48,42 @@ function canUseAnimationFrame(): boolean {
 }
 
 /**
- * A main-query request the coordinator has marked pending: its identity plus
- * the provenance (`DataClientState.settled`) its response would carry.
+ * A main-query request the coordinator has issued and not answered yet: its
+ * identity plus the provenance (`DataClientState.settled`) its response would
+ * carry.
  */
 interface InflightRequest<TInputs extends object> {
   id: number;
   /** Built SQL, or `null` for a query this class did not build (pre-aggregation). */
   sql: string | null;
   inputs: TInputs;
-  /** Whether the coordinator answers it from a pre-aggregated materialized view. */
-  preaggregated: boolean;
+  /** The pre-aggregated update that issued it; `null` for the client's own query. */
+  update: PreaggregatedUpdate<TInputs> | null;
+}
+
+/**
+ * A selection update the coordinator answers from a pre-aggregated table. It
+ * marks the client pending while the table builds, before it issues anything
+ * (see `#onPending`).
+ */
+interface PreaggregatedUpdate<TInputs extends object> {
+  id: number;
+  inputs: TInputs;
+  /**
+   * Whether the coordinator owes the update's next request: the table build
+   * has settled, or the last request on the table failed.
+   */
+  requestDue: boolean;
+  /** The table its last request read; `null` before the first one. */
+  table: TableRefNode | null;
+}
+
+/** The coordinator's pre-aggregation of one client's query. */
+interface TableEntry {
+  /** Settles when the table is built, or the build failed. */
+  build: Promise<unknown>;
+  /** The table last built; `null` while the first build runs. */
+  table: TableRefNode | null;
 }
 
 /**
@@ -120,21 +151,13 @@ export abstract class BaseDataClient<
   /** The dotted-table-name warning fires at most once per client. */
   #warnedDottedSource = false;
   #teardown: Array<() => void> = [];
-  /**
-   * Whether the pending coalesced batch holds a trigger other than a
-   * coalesced `filterBy` change (inputs, a Param, `havingBy`,
-   * `invalidate()`). Read and reset by `#flushCoalesced`: a batch of
-   * `filterBy` changes alone is issued without clearing the coordinator's
-   * pre-aggregation state, any other batch through upstream `requestQuery`.
-   */
-  #batchHasNonSelectionTrigger = false;
   /** Pending macrotask flush for the hidden-tab / non-browser coalescing fallback. */
   #coalesceHandle: ReturnType<typeof setTimeout> | null = null;
 
   /**
    * Request-identity bookkeeping for the current-request guarantee (see
    * `#settle`). `#inflight` is the FIFO of main-query requests the coordinator
-   * has marked pending but not yet settled; `#latestRequest` is the id of the
+   * has issued but not yet answered; `#latestRequest` is the id of the
    * request whose result the store is waiting on (or of the most recent
    * "nothing to fetch" round, which supersedes every in-flight request).
    */
@@ -142,19 +165,18 @@ export abstract class BaseDataClient<
   #latestRequest = 0;
   #inflight: Array<InflightRequest<TInputs>> = [];
   /**
-   * SQL and inputs of the most recently built main query, attributed to the
-   * next request at `queryPending` (`null` once attributed, or after an empty
-   * round). Not every build is submitted: the coordinator's pre-aggregation
-   * optimizer also builds the query to analyze it (see `#isPreaggregated`).
+   * The pre-aggregated selection update the coordinator is working on, from
+   * the pending mark it sends while the table builds until the update is
+   * answered or replaced by a newer request (see `#onPending`).
+   */
+  #preaggregatedUpdate: PreaggregatedUpdate<TInputs> | null = null;
+  /**
+   * SQL and inputs of a main query built in the current synchronous run,
+   * attributed to the request at the next `queryPending`. The coordinator
+   * submits a query in the same run that builds it, so a build still here a
+   * microtask later was only analyzed by the pre-aggregation optimizer.
    */
   #lastBuilt: { sql: string; inputs: TInputs } | null = null;
-  /**
-   * Set when a pre-aggregated request fails: upstream then retries the same
-   * selection update with this client's own query (`updateSelection`), which
-   * the next `queryPending` must attribute to its build (see
-   * `#isPreaggregated`).
-   */
-  #preaggFallback = false;
 
   /** Consumer-owned debugging metadata, held by latest-ref (`setMeta`). */
   #meta: DataClientMeta | undefined;
@@ -226,15 +248,18 @@ export abstract class BaseDataClient<
       // discards the first client before its deferred hook runs); a destroyed
       // client must not re-key adopted FilterSet clauses to its own about-to-die
       // MosaicClient, so short-circuit the hook here.
-      prepare: prepare
-        ? () =>
-            Promise.resolve().then(() => {
-              if (this.#destroyed) {
-                return undefined;
-              }
-              return prepare();
-            })
-        : undefined,
+      prepare: () => {
+        // Upstream prepares a client each time it connects, and never answers
+        // requests issued on an earlier connection.
+        this.#inflight = [];
+        this.#preaggregatedUpdate = null;
+        return Promise.resolve().then(() => {
+          if (this.#destroyed) {
+            return undefined;
+          }
+          return prepare?.();
+        });
+      },
       // Upstream types the filter as always-present, but `requestQuery()`
       // passes undefined when the active clause cross-filters this client.
       // On selection-driven updates the coordinator computes the predicate
@@ -244,29 +269,16 @@ export abstract class BaseDataClient<
         if (this.#destroyed) {
           return;
         }
-        const id = this.#nextRequestId();
-        const built = this.#lastBuilt;
-        const preaggregated = this.#isPreaggregated(built !== null);
-        this.#lastBuilt = null;
-        this.#preaggFallback = false;
-        // A request with nothing attributed — a pre-aggregated update, which
-        // queries a materialized view rather than a query built here (any
-        // build since the last request was the optimizer's analysis) —
-        // answers the current inputs; its SQL is unknown.
-        if (preaggregated || built === null) {
-          this.#inflight.push({ id, sql: null, inputs: this.inputs, preaggregated });
-        } else {
-          this.#inflight.push({ id, sql: built.sql, inputs: built.inputs, preaggregated });
-        }
-        this.patchState({ status: 'pending' } as Partial<TState>);
+        this.#onPending();
       },
       queryResult: (data) => {
         if (this.#destroyed) {
           return;
         }
-        // Successful results are fulfilled in request order (see `#settle`),
-        // so the oldest in-flight request is the one that just completed.
         const request = this.#inflight.shift();
+        if (request?.update && request.update === this.#preaggregatedUpdate) {
+          this.#preaggregatedUpdate = null;
+        }
         if (!this.#settle(request)) {
           return;
         }
@@ -284,19 +296,23 @@ export abstract class BaseDataClient<
         if (this.#destroyed) {
           return;
         }
-        // Errors reject immediately rather than in request order, so match the
-        // failed request by its SQL; fall back to FIFO when nothing matches.
-        const request = this.#takeInflight(error.sql);
-        if (request?.preaggregated === true) {
-          this.#preaggFallback = true;
+        const request = this.#inflight.shift();
+        if (request?.update) {
+          // Upstream answers a failed query on a pre-aggregated table by
+          // retrying it (after rebuilding a dropped table) or by issuing the
+          // client's own query, so the store keeps waiting. If a newer
+          // request has replaced the update, that one is awaited instead.
+          request.update.requestDue = true;
+          return;
         }
         if (!this.#settle(request)) {
           return;
         }
-        // `coordinator.cancel()`/`clear()` reject the current request with
-        // 'Canceled'/'Cleared'. Nothing failed, so the store keeps its
-        // `'pending'` status (and `error`) until the next trigger rather than
-        // advertising an error (see `isQueryCancellation`).
+        // `coordinator.cancel()` and `coordinator.clear({ clients: false })`
+        // reject the current request with 'Canceled'/'Cleared'. Nothing
+        // failed, so the store keeps its `'pending'` status (and `error`)
+        // until the next trigger rather than advertising an error (see
+        // `isQueryCancellation`).
         if (isQueryCancellation(error)) {
           return;
         }
@@ -322,11 +338,6 @@ export abstract class BaseDataClient<
       // relies on upstream `Coordinator.connect` reading `client.filterBy`
       // synchronously (re-verify on upstream bumps).
       this.#client._filterBy = this.#filterBy;
-      // Upstream's frame throttle flushes through `requestQuery`, which
-      // clears the coordinator-wide pre-aggregation state; a batch of
-      // `filterBy` changes alone must not (see `#flushCoalesced`). Same
-      // throttle, same debounce, different flush.
-      this.#client._requestUpdate = throttle(() => this.#flushCoalesced(), true);
     }
 
     this.#wireParams();
@@ -488,10 +499,7 @@ export abstract class BaseDataClient<
    * triggers join it rather than also requesting a frame, even if the tab
    * has become visible in between.
    */
-  #requestCoalescedUpdate(trigger: 'selection' | 'other' = 'other'): void {
-    if (trigger === 'other') {
-      this.#batchHasNonSelectionTrigger = true;
-    }
+  #requestCoalescedUpdate(): void {
     if (this.#client.enabled) {
       // The coalesced request is now the one the store waits on; a result
       // from an older in-flight request landing before the flush fires must
@@ -511,48 +519,8 @@ export abstract class BaseDataClient<
     }
     this.#coalesceHandle = setTimeout(() => {
       this.#coalesceHandle = null;
-      void this.#flushCoalesced();
+      void this.#client.requestQuery();
     });
-  }
-
-  /**
-   * Issue the coalesced query (the frame throttle and the macrotask fallback
-   * both land here). Reads the latest state.
-   *
-   * A batch holding only coalesced `filterBy` changes is issued the way
-   * upstream `Coordinator.updateSelection` issues a standard selection
-   * update — `coordinator.updateClient(client, query)` — rather than through
-   * `MosaicClient.requestQuery` → `Coordinator.requestQuery`, which clears
-   * the coordinator-wide pre-aggregation state. Clearing would wipe every
-   * eligible sibling's materialized table on each brush move and rebuild it
-   * on the next; this client never holds an entry of its own (pre-aggregation
-   * is off for it, and it is in no filter group), so it has nothing to clear.
-   *
-   * Every other batch (inputs, Params, `havingBy`, `invalidate()`, alone or
-   * mixed with a `filterBy` change), a client on the upstream `filterBy`
-   * path, and a disabled client (upstream records the request and runs it on
-   * re-enable, as `updateSelection` does) go through upstream `requestQuery`,
-   * as before.
-   */
-  #flushCoalesced(): Promise<unknown> | null {
-    const nonSelection = this.#batchHasNonSelectionTrigger;
-    this.#batchHasNonSelectionTrigger = false;
-    if (this.#destroyed) {
-      return null;
-    }
-    if (nonSelection || !this.#coalesceFilterBy || !this.#client.enabled) {
-      return this.#client.requestQuery();
-    }
-    const coordinator = this.#client.coordinator;
-    if (!coordinator) {
-      // Mirrors `requestQuery`: a concurrent teardown disconnected it.
-      return null;
-    }
-    const query = this.#client.query();
-    if (!query) {
-      return Promise.resolve(this.#client.update());
-    }
-    return coordinator.updateClient(this.#client, query);
   }
 
   /** Cancel a pending fallback (hidden-tab / non-browser) coalescing flush, if any. */
@@ -562,7 +530,6 @@ export abstract class BaseDataClient<
     }
     clearTimeout(this.#coalesceHandle);
     this.#coalesceHandle = null;
-    this.#batchHasNonSelectionTrigger = false;
   }
 
   destroy(): void {
@@ -588,8 +555,7 @@ export abstract class BaseDataClient<
    * CONTRACT: returning `null` is only safe for clients WITHOUT a `filterBy`
    * Selection. Every trigger this base class owns (initialize, `setInputs`,
    * `refetch`, Params, `havingBy`, a coalesced `filterBy`) flows through
-   * upstream `MosaicClient.requestQuery()` or `#flushCoalesced`, both of
-   * which null-guard the query — but
+   * upstream `MosaicClient.requestQuery()`, which null-guards the query — but
    * upstream `Coordinator.updateSelection` (the `filterBy` 'value' listener
    * for clients that can pre-aggregate or set `coalesceFilterBy: false`)
    * calls `client.query(filter)` and submits the result to the connector
@@ -781,16 +747,11 @@ export abstract class BaseDataClient<
   /**
    * The WHERE predicate for a query the coordinator asked this client to
    * build. Upstream passes the predicate it resolved (`undefined` when the
-   * active clause cross-filters this client); a coalesced `filterBy` ignores
-   * it and resolves the latest clause list itself (see `#currentWhere`).
-   * Upstream's `MosaicClient.query` also admits `null`; it is treated like
-   * `undefined`.
+   * active clause cross-filters this client). Upstream's `MosaicClient.query`
+   * also admits `null`; it is treated like `undefined`.
    */
   #whereFor(filter: FilterExpr | null | undefined): FilterExpr {
-    if (this.#coalesceFilterBy || filter === undefined || filter === null) {
-      return this.#currentWhere();
-    }
-    return filter;
+    return filter ?? this.#currentWhere();
   }
 
   /**
@@ -798,24 +759,9 @@ export abstract class BaseDataClient<
    * bypasses the active-clause short-circuit (which exists to elide
    * redundant selection updates) while still excluding this client's own
    * clauses in cross-filtering contexts.
-   *
-   * A coalesced `filterBy` resolves the Selection's resolved clause list
-   * (`_resolved`) instead of `.clauses`: the coalesced flush runs a beat
-   * after the change, and `.clauses` is the last *dispatched* value, which
-   * lags while a newer update is queued behind a still-pending dispatch
-   * (another client's in-flight `updateSelection`). The upstream path keeps
-   * upstream's `.clauses` reading. A `havingBy` that is this same Selection
-   * reads `_resolved` too (see `#resolveHaving`).
    */
   #currentWhere(): FilterExpr {
-    const filterBy = this.#filterBy;
-    if (!filterBy) {
-      return [];
-    }
-    if (!this.#coalesceFilterBy) {
-      return filterBy.predicate(this.#client, true) ?? [];
-    }
-    return resolvedPredicate(filterBy, this.#client, true) ?? [];
+    return this.#filterBy?.predicate(this.#client, true) ?? [];
   }
 
   #materialize(where: FilterExpr): MosaicQuery | string | null {
@@ -841,7 +787,13 @@ export abstract class BaseDataClient<
       return null;
     }
     const sql = String(query);
-    this.#lastBuilt = { sql, inputs: this.inputs };
+    const built = { sql, inputs: this.inputs };
+    this.#lastBuilt = built;
+    queueMicrotask(() => {
+      if (this.#lastBuilt === built) {
+        this.#lastBuilt = null;
+      }
+    });
     this.patchState({
       inputs: this.inputs,
       lastQuery: sql,
@@ -850,12 +802,9 @@ export abstract class BaseDataClient<
     if (typeof query === 'string') {
       return query;
     }
-    // Hand the coordinator a query frozen at `sql`, so the request it sends
-    // (alone or consolidated), the result it caches and the `QueryError.sql`
-    // it reports all match the in-flight entry recorded at `queryPending`
-    // even if a live Param the query interpolates changes meanwhile (see
-    // `freezeQuerySql`).
-    return freezeQuerySql(query, sql);
+    // The coordinator renders the query again when it sends, consolidates,
+    // caches or reports it; freezing its Params keeps all of those at `sql`.
+    return freezeQueryParams(query);
   }
 
   /**
@@ -924,46 +873,94 @@ export abstract class BaseDataClient<
   }
 
   /**
-   * Whether the request the coordinator is marking pending right now is a
-   * pre-aggregated update, answered from a materialized view rather than a
-   * query built here.
+   * Attribute an upstream `queryPending` call.
    *
-   * Upstream's pre-aggregation optimizer (`PreAggregator.request`, run on
-   * Selection activation and on selection updates) calls this client's
-   * `query()` to analyze it and to build the view — without submitting it —
-   * so the last build is not necessarily the submitted query. Upstream
-   * submits a pre-aggregated update exactly when the coordinator holds a
-   * view for this client (`preaggregator.entries` with a `result`) and the
-   * selection update carries an active clause with a source to answer from
-   * it; every client-initiated request goes through
-   * `Coordinator.requestQuery`, which clears those entries before
-   * submitting (a coalesced `filterBy` flush skips the clear — see
-   * `#flushCoalesced` — but such a client is in no filter group, so it never
-   * holds an entry). Two standard queries are issued while a view is still held:
-   * upstream's retry after a failed pre-aggregated update, recognized by
-   * `#preaggFallback` plus a fresh build; and an update without an active
-   * clause (a `Selection.reset()` removes it but leaves the cached entry), for
-   * which `PreAggregator.request` declines before consulting the cache.
+   * Upstream marks a client pending once per request, right before issuing it,
+   * and once more at the start of every selection update it can answer from a
+   * pre-aggregated table, before waiting for the table to build. That first
+   * mark has no response of its own, and the update may end without issuing
+   * anything (a newer request replaces it), so it must not enter `#inflight`.
+   * It does supersede the requests before it: the selection has changed.
+   *
+   * The two are told apart by where the update stands. A mark for a client
+   * whose update would be answered from a table opens a new update, unless the
+   * current update's next request is due. (After a failed query on a table, a
+   * retry reads a rebuilt one. A mark that still finds the failed table is a new
+   * update, which a coordinator with `maxPendingUpdates` above 1 can start
+   * during the rebuild.) The next request is then either
+   *
+   * - the query on the table (no build in this run). It answers the state the
+   *   update started from, so it keeps the update's id: an inputs or Param
+   *   change made while the table was building still supersedes it;
+   * - the client's own query, when the build or the query on the table failed.
+   *   It was just built from the latest state, like any other request.
    */
-  #isPreaggregated(builtSinceLastRequest: boolean): boolean {
-    if (this.#preaggFallback && builtSinceLastRequest) {
-      return false;
+  #onPending(): void {
+    const built = this.#lastBuilt;
+    this.#lastBuilt = null;
+    const update = this.#preaggregatedUpdate;
+    const entry = this.#tableEntry();
+    const rebuilding =
+      built === null && update !== null && update.table !== null && update.table === entry?.table;
+
+    if (entry !== null && (!update?.requestDue || rebuilding)) {
+      this.#startPreaggregatedUpdate(entry.build);
+      return;
     }
-    const preaggregator = this.#client.coordinator?.preaggregator;
-    if (!preaggregator || !preaggregator.enabled) {
-      return false;
+    if (built === null && update?.requestDue) {
+      update.requestDue = false;
+      update.table = entry?.table ?? null;
+      this.#inflight.push({ id: update.id, sql: null, inputs: update.inputs, update });
+      return;
+    }
+    this.#preaggregatedUpdate = null;
+    this.#inflight.push({
+      id: this.#nextRequestId(),
+      sql: built?.sql ?? null,
+      inputs: built?.inputs ?? this.inputs,
+      update: null,
+    });
+    this.patchState({ status: 'pending' } as Partial<TState>);
+  }
+
+  /** Track a selection update that waits for `build` before its first request. */
+  #startPreaggregatedUpdate(build: Promise<unknown>): void {
+    const update: PreaggregatedUpdate<TInputs> = {
+      id: this.#nextRequestId(),
+      inputs: this.inputs,
+      requestDue: false,
+      table: null,
+    };
+    this.#preaggregatedUpdate = update;
+    // Registered before upstream awaits the same promise, so it runs first.
+    const settled = () => {
+      update.requestDue = true;
+    };
+    build.then(settled, settled);
+    this.patchState({ status: 'pending' } as Partial<TState>);
+  }
+
+  /**
+   * The pre-aggregated table that would answer a selection update of this
+   * client right now, built or still building, or `null` when the update would issue
+   * the client's own query. Mirrors upstream `PreAggregator.request`: the
+   * coordinator holds an entry with a build for this client, and the active
+   * clause has a source. `Coordinator.requestQuery` deletes the client's entry
+   * before it issues the client's own query, and a `Selection.reset()` keeps
+   * the entry but leaves no active clause.
+   */
+  #tableEntry(): TableEntry | null {
+    const entry = this.#client.coordinator?.preaggregator.entries.get(this.#client);
+    if (!entry || !('result' in entry) || entry.result === null) {
+      return null;
     }
     // Upstream types `active` as always present, but it is undefined once
     // the clause that set it has been removed (`Selection.reset`).
     const active = this.#client.filterBy?.active as SelectionClause | undefined;
     if (!active?.source) {
-      return false;
+      return null;
     }
-    const entry = preaggregator.entries.get(this.#client);
-    if (!entry || !('result' in entry)) {
-      return false;
-    }
-    return entry.result !== null;
+    return { build: entry.result, table: entry.table };
   }
 
   /**
@@ -977,21 +974,6 @@ export abstract class BaseDataClient<
   }
 
   /**
-   * Remove and return the in-flight request whose SQL matches `sql`, falling
-   * back to the oldest in-flight request when none matches (a request issued
-   * by the coordinator's pre-aggregation path carries a query this class did
-   * not build).
-   */
-  #takeInflight(sql: string): InflightRequest<TInputs> | undefined {
-    const index = this.#inflight.findIndex((request) => request.sql === sql);
-    if (index === -1) {
-      return this.#inflight.shift();
-    }
-    const [request] = this.#inflight.splice(index, 1);
-    return request;
-  }
-
-  /**
    * Current-request guarantee: a completed main-query request may only write
    * `status`/data (and its provenance, `settled`) to the store when it is the
    * request the store is waiting on.
@@ -1001,12 +983,9 @@ export abstract class BaseDataClient<
    * `'error'`) against inputs that a still-pending request will answer.
    *
    * The upstream hooks (`queryPending`/`queryResult`/`queryError`) carry no
-   * request identity, so attribution relies on two coordinator properties:
-   * `QueryManager` fulfills successful results in submission order, which
-   * makes the oldest in-flight request the completed one; and failures are
-   * wrapped in a `QueryError` carrying the failed SQL, which identifies the
-   * request directly (errors reject out of order). Two concurrent requests
-   * with identical SQL are indistinguishable but also interchangeable.
+   * request identity. `Coordinator.updateClient` delivers a client's results
+   * and errors in the order it issued them, one per request, so the oldest
+   * in-flight request is the one being answered.
    *
    * Returns true when the settled request is the current one. Also returns
    * true when no in-flight request is known (nothing to compare against), so
@@ -1022,22 +1001,9 @@ export abstract class BaseDataClient<
   /**
    * The HAVING predicate, read like upstream `selection.predicate(client)`
    * (active-clause short-circuit and cross-filter self-exclusion kept).
-   *
-   * When `havingBy` is the coalesced `filterBy` Selection itself, it reads
-   * the same resolved clause list (`_resolved`) as `#currentWhere`, so one
-   * query never pairs a WHERE from a queued update with a HAVING from the
-   * last dispatched one. A distinct `havingBy` keeps reading `.clauses`: it
-   * re-queries from its own `'value'` dispatch, so `.clauses` is current.
    */
   #resolveHaving(): FilterExpr {
-    const havingBy = this.#havingBy;
-    if (!havingBy) {
-      return [];
-    }
-    if (this.#coalesceFilterBy && havingBy === this.#filterBy) {
-      return resolvedPredicate(havingBy, this.#client, false) ?? [];
-    }
-    return havingBy.predicate(this.#client) ?? [];
+    return this.#havingBy?.predicate(this.#client) ?? [];
   }
 
   #wireParams(): void {
@@ -1066,18 +1032,12 @@ export abstract class BaseDataClient<
    *
    * Only wired for clients whose pre-aggregation is off, so leaving the
    * upstream path forgoes no optimization; a client that can pre-aggregate
-   * keeps `updateSelection`, which is what feeds the optimizer. A batch of
-   * these changes alone is issued like `updateSelection` issues a standard
-   * update (`#flushCoalesced`), leaving eligible siblings' pre-aggregated
-   * tables in place.
+   * keeps `updateSelection`, which is what feeds the optimizer.
    *
    * - cross-mode self-skip: no re-query when the clause that changed is this
-   *   client's own (`predicate(client)` is `undefined`). This mirrors
-   *   `#wireHavingBy` and upstream's pre-aggregation path (the `Skip`
-   *   branch of `PreAggregator.request`), not what upstream does for this
-   *   client class: with pre-aggregation off, `updateSelection` re-queries
-   *   on an own-clause change too. Skipping is safe because an own clause
-   *   never participates in this client's own predicate, and clause
+   *   client's own (`predicate(client)` is `undefined`), as in
+   *   `updateSelection` and `#wireHavingBy`. Skipping is safe because an own
+   *   clause never participates in this client's own predicate, and clause
    *   re-keying only happens in `prepare`, which the initialization skip
    *   below and the first query cover;
    * - a disabled client records the request and runs it once re-enabled
@@ -1108,7 +1068,7 @@ export abstract class BaseDataClient<
       if (this.#client.enabled && !this.#client.initialized) {
         return;
       }
-      this.#requestCoalescedUpdate('selection');
+      this.#requestCoalescedUpdate();
     };
     filterBy.addEventListener('value', listener);
     this.onDestroy(() => filterBy.removeEventListener('value', listener));
@@ -1142,26 +1102,6 @@ export abstract class BaseDataClient<
     havingBy.addEventListener('value', listener);
     this.onDestroy(() => havingBy.removeEventListener('value', listener));
   }
-}
-
-/**
- * `selection.predicate(client, noSkip)` evaluated over the Selection's
- * resolved clause list (and its active clause) rather than its last
- * dispatched one. Delegates to the Selection's own resolver, so union /
- * intersect / `empty` / `cross` semantics, the active-clause short-circuit
- * (unless `noSkip`) and cross-filter self-exclusion are unchanged.
- */
-function resolvedPredicate(
-  selection: Selection,
-  client: MosaicClient,
-  noSkip: boolean,
-): ReturnType<Selection['predicate']> {
-  const clauses = selection._resolved;
-  const active = noSkip ? null : clauses.active;
-  // Upstream's `predicate` passes a null (`noSkip`) or possibly missing
-  // active clause the same way (typed as always present); the resolver
-  // null-guards it.
-  return selection.resolver.predicate(clauses, active!, client);
 }
 
 /**

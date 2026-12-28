@@ -113,7 +113,9 @@ export interface DataClientState<TInputs extends object> {
    *
    * A cancelled main query (`coordinator.cancel()`/`clear()`) is not a
    * failure and never lands here: the store keeps `status: 'pending'` (and
-   * its previous `error`) until the next trigger re-queries.
+   * its previous `error`) until the next trigger re-queries. Neither is a
+   * failed pre-aggregated update, which the coordinator answers with the
+   * client's own query instead.
    */
   error: Error | null;
   /**
@@ -225,10 +227,6 @@ export interface DataClientOptions<TInputs extends object> {
    * follows the client's own `filterStable` / `skipSources`, not the
    * coordinator: a `filterStable: true` client on a coordinator with
    * pre-aggregation disabled keeps the upstream path.
-   *
-   * A batch of `filterBy` changes alone is issued like upstream's standard
-   * selection update, without clearing the coordinator's pre-aggregation
-   * state, so pre-aggregating siblings keep their materialized tables.
    *
    * The trade-off is one animation frame of latency on selection-driven
    * re-queries in a visible tab (upstream issues them synchronously). Set

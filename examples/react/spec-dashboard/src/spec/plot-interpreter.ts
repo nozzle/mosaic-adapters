@@ -17,7 +17,7 @@ import type { Selection } from '@uwdata/mosaic-core';
  * brush overlay) mutate the built plot's `width`/`height`/`margin*`/`*Ticks`
  * attributes in place — the exact set this module writes as geometry directives.
  *
- * ## vgplot API verification (against @uwdata/vgplot 0.35.0)
+ * ## vgplot API verification (against @uwdata/vgplot 0.36.0)
  *
  * - marks: `rectY`, `dot`, `lineY`, `areaY`, `regressionY` — `(data, channels)`.
  * - `from(table, { filterBy })` — the mark data source.
@@ -55,8 +55,8 @@ import type {
 
 // ── The vgplot API surface this module drives ────────────────────────────────
 //
-// `createAPIContext()` is typed `any` upstream, so the caller narrows it to this
-// structural interface once at the boundary. Every builder returns an opaque
+// The caller narrows the vgplot API context to this structural interface once at
+// the boundary. Every builder returns an opaque
 // directive / encoding — the interpreter never inspects them.
 
 /** An opaque vgplot plot directive (mark, interactor, or attribute). */

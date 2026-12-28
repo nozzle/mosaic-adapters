@@ -339,6 +339,8 @@ const moduleOnlyExports = [
   'MosaicClient',
   'RestConnector',
   'DuckDBWASMConnector',
+  'ClickHouseConnector',
+  'clickHouseCodeGenerator',
   'restConnector',
   'wasmConnector',
   'namedPlots',

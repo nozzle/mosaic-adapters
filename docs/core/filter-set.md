@@ -74,12 +74,12 @@ filters.batch((tx) => {
 });
 ```
 
-Nothing changes unless you call `batch`. How much it saves depends on the target's resolver:
+Nothing changes unless you call `batch`. What it saves depends on how a client follows the target:
 
-- **Crossfilter** targets run one query round per write: Mosaic's dispatch queue keeps one pending update per clause source.
-- **Intersect, union and single** targets already collapse to about two rounds: the first write runs right away and the queue keeps only the latest value.
+- **Clients that can pre-aggregate, and vgplot marks**, run about two query rounds for several writes in one tick: the first write queries right away, on an intermediate state, and Mosaic's coordinator holds the rest back until that query has answered, then queries only the newest value. (The coordinator's `maxPendingUpdates` option, default `1`, sets how many updates may be in flight. With a higher limit, a crossfilter target can run one round per write.)
+- **[Coalesced](./concepts.md#one-query-per-action) data clients** already run one round.
 
-Batched, both run one round. In detail:
+Batched, every client runs one round. In detail:
 
 - Each write updates the target's resolved clauses as it happens, so context predicates and later writes in the batch see it. When the callback returns, every touched Selection emits once: targets, and the `compose` / `cascading` contexts and skip projections derived from them. Then `store` updates once and the persister is written once (`'update'`, or `null` / `'clear'` if the set ended up empty; `'external'`, as without a batch, when the only change was a clause dropped from outside the set).
 - `store.state` is not updated until the batch ends.

@@ -167,44 +167,29 @@ export function FacetMultiSelect(props: FacetMultiSelectProps) {
   // Keyed on the client identity, not `selected`: toggles already write with
   // `clients`.
   //
-  // Then a corrective refetch. The re-attach `filterSet.set` above updates the
-  // clause's `clients` via `Selection.update`, but that update is dispatched
-  // ASYNCHRONOUSLY (Mosaic's AsyncDispatch queues it behind any in-flight emit)
-  // AND `MosaicClient.requestQuery` captures the filter predicate at call time,
-  // not at execution time. So the facet's first enabled query can read a
-  // predicate that still carries the facet's OWN (previous, dead-mount) clause
-  // — filtering the facet's own value out of its option list (e.g. reddit.com
-  // vanishing from the Domain list after a Builder-authored not_in). That first
-  // query cannot self-correct: the clause-clients update is deliberately skipped
-  // for its own clients. We therefore AWAIT the filterBy selection's pending
-  // dispatch (so the new clause-clients set has landed and `predicate(client)`
-  // self-excludes), then force one refetch that re-reads the corrected
-  // predicate. Keyed on the client identity: a remount / StrictMode revive /
+  // Then a corrective re-query. `Selection.update` delivers its value
+  // asynchronously when an earlier update is still being dispatched (several
+  // facets re-attach in one commit, say), so the facet's first enabled query can
+  // read a predicate that still carries the facet's OWN (previous, dead-mount)
+  // clause — filtering the facet's own value out of its option list (e.g.
+  // reddit.com vanishing from the Domain list after a Builder-authored not_in).
+  // That first query cannot self-correct: a clause update is deliberately
+  // skipped for its own clients. `invalidate()` re-queries once more, on the
+  // next frame, by which time the updates have been delivered and the predicate
+  // self-excludes. Keyed on the client identity: a remount / StrictMode revive /
   // structural recreation yields a new `clients` set and re-runs this.
   useEffect(() => {
     const committed = filterSet.store.state.specs.find((entry) => entry.id === specId);
-    const isSelfReferential = committed !== undefined && Array.isArray(committed.value);
-    if (isSelfReferential) {
-      // Reading committed at effect time (not via the render-scope `selected`)
-      // keeps this a pure re-attach — deps are the client identity + spec id.
-      filterSet.set({ ...committed, id: specId }, { clients });
-    } else {
+    if (committed === undefined || !Array.isArray(committed.value)) {
       // No self-referential clause to correct: the plain enabled query already
       // reads a correct predicate.
       return;
     }
-    let cancelled = false;
-    // Wait for the clause-clients update to flush, then re-query against the
-    // now self-excluding predicate.
-    void page.pending('value').then(() => {
-      if (!cancelled) {
-        void facet.client.refetch();
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [clients, specId, facet.client, filterSet, page]);
+    // Reading committed at effect time (not via the render-scope `selected`)
+    // keeps this a pure re-attach — deps are the client identity + spec id.
+    filterSet.set({ ...committed, id: specId }, { clients });
+    facet.client.invalidate();
+  }, [clients, specId, facet.client, filterSet]);
 
   const toggle = (rawValue: unknown) => {
     const value = String(rawValue);

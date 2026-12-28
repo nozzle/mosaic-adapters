@@ -137,30 +137,18 @@ export function FacetMultiSelect(props: FacetMultiSelectProps) {
 
   // Re-attach this client when it (re)mounts over an already-active selection so
   // the new option query self-excludes. This MUST NOT mutate spec content: it
-  // re-sets the COMMITTED spec verbatim with `{ clients }`. Then, because the
-  // clause-clients update dispatches asynchronously and the first query captures
-  // the predicate at call time, await the page selection's pending dispatch and
-  // force one refetch against the now self-excluding predicate.
+  // re-sets the COMMITTED spec verbatim with `{ clients }`. Then, because that
+  // update can be delivered after the first query has read the predicate, and a
+  // clause update never re-queries its own clients, `invalidate()` re-queries on
+  // the next frame against the now self-excluding predicate.
   useEffect(() => {
     const current = filterSet.store.state.specs.find((entry) => entry.id === specId);
     if (current === undefined || !Array.isArray(current.value)) {
       return;
     }
     filterSet.set({ ...current, id: specId }, { clients });
-    if (page === undefined) {
-      void facet.client.refetch();
-      return;
-    }
-    let cancelled = false;
-    void page.pending('value').then(() => {
-      if (!cancelled) {
-        void facet.client.refetch();
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [clients, specId, facet.client, filterSet, page]);
+    facet.client.invalidate();
+  }, [clients, specId, facet.client, filterSet]);
 
   const toggle = (rawValue: unknown) => {
     const value = String(rawValue);

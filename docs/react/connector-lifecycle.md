@@ -145,6 +145,8 @@ function disposeConnection(connection: Connection): void {
 }
 ```
 
+If you write your own connector, it must also answer `preagg` requests, which Mosaic 0.36 uses to build pre-aggregated tables: for `{ type: 'preagg', sql }`, create a table from the SELECT in `sql` and resolve to `{ reference }`, the table's name parts (`['memory', 'mosaic', 'preagg_c92f']`). The same query should give the same table. Mosaic's own `wasmConnector` does this in the browser, and its `restConnector` passes the request on, so the data server must be 0.36 or newer too. A connector that rejects `preagg` requests still works: the coordinator logs a warning and falls back to each client's own query. To skip the attempt, construct the coordinator with `preagg: { enabled: false }`. See Mosaic's [connector reference](https://idl.uw.edu/mosaic/api/core/connectors.html).
+
 Retry and reconnect are app policy layered on top: a remote backend that goes away is exactly the case `recreate()` exists for. Wire a health-check ping (or your own connector's error handling) to call `recreate()`, and the connection-identity keying below does the rest — the whole page rebuilds against a fresh coordinator. The library takes no stance on _when_ to retry (immediate, backoff, user-triggered "Reconnect" button); that decision is yours.
 
 ## Teardown order

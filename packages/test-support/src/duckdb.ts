@@ -9,13 +9,14 @@ import { createRequire } from 'node:module';
 import type * as DuckDBBlocking from '@duckdb/duckdb-wasm/blocking';
 import { tableFromArrays, tableToIPC } from '@uwdata/flechette';
 import type { Table } from '@uwdata/flechette';
-import { Coordinator } from '@uwdata/mosaic-core';
+import { Coordinator, decodeIPC } from '@uwdata/mosaic-core';
 import type {
-  ArrowQueryRequest,
   Connector,
-  ExecQueryRequest,
+  ConnectorRequest,
   MosaicClient,
+  PreaggResponse,
 } from '@uwdata/mosaic-core';
+import { TableRefNode, literal } from '@uwdata/mosaic-sql';
 
 const require = createRequire(import.meta.url);
 
@@ -48,8 +49,11 @@ export async function createTestDb(): Promise<TestDb> {
   const connectorQueries: Array<string> = [];
 
   const connector = {
-    query(request: ArrowQueryRequest | ExecQueryRequest) {
+    query(request: ConnectorRequest) {
       const { type, sql } = request;
+      if (type === 'preagg') {
+        return materializeWithExec(connector, sql);
+      }
       connectorQueries.push(sql);
       const buffer = conn.useUnsafe((bindings, connId) => bindings.runQuery(connId, sql));
       if (type === 'exec') {
@@ -87,6 +91,32 @@ export async function createTestDb(): Promise<TestDb> {
       await coordinator.exec(sql);
     },
   };
+}
+
+/**
+ * Serve a `preagg` request (Mosaic 0.36+) by creating the table through the
+ * connector's own `exec`, as Mosaic's in-browser DuckDB connector does. A copy
+ * of upstream `materializeWithExec` (mosaic-core `connectors/Connector.ts`),
+ * which the package does not export.
+ */
+export async function materializeWithExec(
+  connector: Connector,
+  sql: string,
+): Promise<PreaggResponse> {
+  const rows = decodeIPC(
+    await connector.query({
+      type: 'arrow',
+      sql: `SELECT current_database() AS catalog, left(sha256(${literal(sql)}), 16) AS hash`,
+    }),
+  ).toArray();
+  const { catalog, hash } = rows[0] as { catalog: string; hash: string };
+  const schema = new TableRefNode([catalog, 'mosaic']);
+  const ref = new TableRefNode([...schema.table, `preagg_${hash}`]);
+  await connector.query({
+    type: 'exec',
+    sql: `CREATE SCHEMA IF NOT EXISTS ${schema}; CREATE TABLE IF NOT EXISTS ${ref} AS ${sql}`,
+  });
+  return { reference: ref.table };
 }
 
 export async function createAthletesDb(): Promise<TestDb> {
