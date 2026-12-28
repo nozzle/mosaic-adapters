@@ -377,6 +377,7 @@ describe('ignored-filter warning (development only)', () => {
     const acknowledged = createValuesClient({
       coordinator: db.coordinator,
       query: (ctx) => {
+        // oxlint-disable-next-line typescript/no-meaningless-void-operator -- the documented way to acknowledge an unused predicate
         void ctx.where;
         return Query.from('t').select({ n: count() });
       },

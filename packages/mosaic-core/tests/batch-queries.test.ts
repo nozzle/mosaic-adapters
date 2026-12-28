@@ -246,10 +246,7 @@ describe('a coalesced data client (filterStable: false)', () => {
       filterBy: $where,
       // Pre-aggregation off: `filterBy` changes take the coalesced path.
       filterStable: false,
-      query: ({ where }) =>
-        Query.from('athletes')
-          .select({ total: count() })
-          .where(where as FilterExpr),
+      query: ({ where }) => Query.from('athletes').select({ total: count() }).where(where),
     });
     const issued: Array<string> = [];
     const updateClient = db.coordinator.updateClient.bind(db.coordinator);

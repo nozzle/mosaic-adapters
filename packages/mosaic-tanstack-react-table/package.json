@@ -55,7 +55,7 @@
     "@nozzleio/test-support": "workspace:*",
     "@tanstack/react-table": "catalog:",
     "@tanstack/table-core": "catalog:",
-    "@types/react": "^19.3.0",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "@uwdata/mosaic-core": "catalog:",
     "@uwdata/mosaic-sql": "catalog:",

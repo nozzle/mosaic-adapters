@@ -305,7 +305,7 @@ describe('rowCount: "query"', () => {
       if (/__total_rows__/.test(String(query))) {
         countAttempts += 1;
         if (countAttempts === 1) {
-          return Promise.reject(countError) as ReturnType<typeof db.coordinator.query>;
+          return Promise.reject(countError);
         }
       }
       return originalQuery(query, options);
@@ -742,7 +742,7 @@ describe('nested top-k under pre-aggregation', () => {
       coordinator: db.coordinator,
       filterBy: $page,
       filterStable: false,
-      query: ({ where }) => lightestTwoTotal(where as FilterExpr),
+      query: ({ where }) => lightestTwoTotal(where),
     });
     await waitFor(() => {
       expect(widget.store.state.status).toBe('success');
