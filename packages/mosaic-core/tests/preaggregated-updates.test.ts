@@ -19,7 +19,13 @@ import {
   clausePoint,
 } from '@uwdata/mosaic-core';
 import type { ClauseSource, Connector, ConnectorRequest } from '@uwdata/mosaic-core';
-import { Query, count, duckDBCodeGenerator, sql } from '@uwdata/mosaic-sql';
+import {
+  Query,
+  clickHouseCodeGenerator,
+  count,
+  duckDBCodeGenerator,
+  sql,
+} from '@uwdata/mosaic-sql';
 import { describe, expect, test } from 'vitest';
 
 import { createValuesClient } from '../src/index';
@@ -601,6 +607,24 @@ describe('falling back from a table', () => {
     expect(client.store.state).toMatchObject({ status: 'success', values: { n: 4 } });
     expect(log.some((entry) => entry.status === 'error')).toBe(false);
     sibling.destroy();
+    client.destroy();
+  });
+
+  test("a failed query on the table in another SQL dialect settles with the client's own query", async () => {
+    const { coordinator, filterBy, client, builds, queries, log } = await createHeldClient();
+    coordinator.manager.sqlCodegen(clickHouseCodeGenerator);
+
+    filterBy.update(sport('swim'));
+    builds[0]!.resolve();
+    await settle(0);
+    expect(queries[1]!.sql).toContain('preagg_1');
+    queries[1]!.reject(new Error('boom'));
+    await settle(0);
+    expect(queries[2]!.sql).not.toContain('preagg_1');
+    queries[2]!.resolve(4);
+    await settle(0);
+    expect(client.store.state).toMatchObject({ status: 'success', values: { n: 4 }, error: null });
+    expect(log.some((entry) => entry.status === 'error')).toBe(false);
     client.destroy();
   });
 
