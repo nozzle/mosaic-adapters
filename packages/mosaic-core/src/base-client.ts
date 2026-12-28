@@ -1,7 +1,7 @@
 import { Store } from '@tanstack/store';
 import { makeClient } from '@uwdata/mosaic-core';
 import type { MosaicClient, QueryError, Selection } from '@uwdata/mosaic-core';
-import { Query } from '@uwdata/mosaic-sql';
+import { Query, TableRefNode } from '@uwdata/mosaic-sql';
 import type { FilterExpr, Query as MosaicQuery, SelectQuery } from '@uwdata/mosaic-sql';
 
 import { mirrorClientMeta } from './client-meta';
@@ -61,8 +61,6 @@ interface PendingCall<TInputs extends object> extends RequestOrigin<TInputs> {
   connection: unknown;
   /** The table update the call belongs to; `null` for the client's own query. */
   update: TableUpdate<TInputs> | null;
-  /** Whether that update had a table to read when the call was made. */
-  canRead: boolean;
 }
 
 /** A main-query request the coordinator has issued and not answered yet. */
@@ -83,8 +81,6 @@ interface TableUpdate<TInputs extends object> {
   announced: boolean;
   /** A query on the table is in flight. */
   reading: boolean;
-  /** The table whose query failed; only another announcement can lead to reading it again. */
-  failedTable: unknown;
 }
 
 /**
@@ -298,14 +294,18 @@ export abstract class BaseDataClient<
           return;
         }
         const request = this.#takeAnswered();
-        if (request?.update) {
+        const update = request?.update ?? null;
+        if (update !== null && namesTable(error.sql, update.entry)) {
           // Upstream answers a failed query on a pre-aggregated table by
           // retrying it (after rebuilding a dropped table) or by issuing the
           // client's own query, so the store keeps waiting. If a newer
           // request has replaced the update, that one is awaited instead.
-          request.update.reading = false;
-          request.update.failedTable = tableOf(request.update.entry);
+          update.reading = false;
           return;
+        }
+        if (update !== null && update === this.#tableUpdate) {
+          // A custom query (`Coordinator.updateClient`) replaced the update.
+          this.#tableUpdate = null;
         }
         if (!this.#settle(request)) {
           return;
@@ -918,7 +918,6 @@ export abstract class BaseDataClient<
     this.#pendingCall = {
       ...origin,
       update,
-      canRead: update !== null && this.#canReadTable(update),
       delivery: this.#latestDelivery(),
       connection: this.#connection(),
     };
@@ -941,7 +940,7 @@ export abstract class BaseDataClient<
       return;
     }
     this.#pendingCall = null;
-    const { id, sql, inputs, update, canRead, connection } = call;
+    const { id, sql, inputs, update, connection } = call;
     if (connection !== this.#connection()) {
       // The client has been disconnected since; nothing will answer the call.
       this.#tableUpdate = null;
@@ -951,7 +950,6 @@ export abstract class BaseDataClient<
       // The coordinator announced a table update.
       if (update !== null) {
         update.announced = true;
-        update.failedTable = null;
         return;
       }
       // Someone else built the client's query just before the announcement.
@@ -961,14 +959,12 @@ export abstract class BaseDataClient<
         entry: this.#preaggregationEntry(),
         announced: true,
         reading: false,
-        failedTable: null,
       };
       return;
     }
-    // A request without a table to read comes from outside the client
-    // (`Coordinator.updateClient`), and replaces the update.
-    const table = update?.announced && canRead ? update : null;
+    const table = update?.announced ? update : null;
     if (table === null) {
+      // The client's own query, or one from outside it (`Coordinator.updateClient`).
       this.#tableUpdate = null;
     } else {
       table.reading = true;
@@ -996,26 +992,12 @@ export abstract class BaseDataClient<
       entry: this.#preaggregationEntry(),
       announced: false,
       reading: false,
-      failedTable: null,
     };
     if (this.#isOutdatedTable()) {
       // The coalesced query stays the one the store waits on.
       this.#nextRequestId();
     }
     return update;
-  }
-
-  /**
-   * Whether the coordinator can be querying the table of `update`: it has been
-   * built, and rebuilt if a query on it failed. `Coordinator.requestQuery`
-   * drops the client's entry, so a query issued that way never reads a table.
-   */
-  #canReadTable(update: TableUpdate<TInputs>): boolean {
-    const table = tableOf(update.entry);
-    if (table === null || table === update.failedTable) {
-      return false;
-    }
-    return this.#preaggregationEntry() !== undefined;
   }
 
   /** Whether the client's table predates its latest inputs or Params. */
@@ -1202,9 +1184,12 @@ export abstract class BaseDataClient<
   }
 }
 
-/** The table a pre-aggregation entry of the coordinator holds; `null` before it is built. */
-function tableOf(entry: unknown): unknown {
-  return entry instanceof Object && 'table' in entry ? entry.table : null;
+/** Whether `sql` reads the table of a pre-aggregation entry of the coordinator. */
+function namesTable(sql: string, entry: unknown): boolean {
+  if (!(entry instanceof Object) || !('table' in entry)) {
+    return false;
+  }
+  return entry.table instanceof TableRefNode && sql.includes(entry.table.name);
 }
 
 /**

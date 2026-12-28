@@ -503,6 +503,35 @@ describe('falling back from a table', () => {
     client.destroy();
   });
 
+  test('activity on an unrelated Selection does not turn a failed table query into an error', async () => {
+    const { coordinator, filterBy, client, builds, queries, log } = await createHeldClient();
+    const other = Selection.crossfilter();
+    const bystander = createValuesClient<Totals>({
+      coordinator,
+      filterBy: other,
+      query: ({ where }) => Query.from('u').select({ n: count() }).where(where),
+    });
+    await settle(0);
+    queries[1]!.resolve(1);
+    await settle(0);
+
+    filterBy.update(sport('swim'));
+    await settle(0);
+    // The coordinator forgets every client's entry when the active source changes.
+    other.activate(name('Ada'));
+    builds[0]!.resolve();
+    await settle(0);
+    expect(queries[2]!.sql).toContain('preagg_1');
+    queries[2]!.reject(new Error('boom'));
+    await settle(0);
+    queries[3]!.resolve(4);
+    await settle(0);
+    expect(client.store.state).toMatchObject({ status: 'success', values: { n: 4 } });
+    expect(log.some((entry) => entry.status === 'error')).toBe(false);
+    bystander.destroy();
+    client.destroy();
+  });
+
   test("the client's own query failing too is an error", async () => {
     const { filterBy, client, builds, queries } = await createHeldClient();
 
@@ -784,6 +813,78 @@ describe('requests made through Mosaic itself', () => {
       client.destroy();
     },
   );
+
+  test('a custom query that fails while another client rebuilds a shared table is an error', async () => {
+    const { coordinator, filterBy, client, builds, queries } = await createHeldClient();
+    // Same query and clause source, so both clients read one table.
+    const twinFilter = Selection.crossfilter();
+    const twin = createValuesClient<Totals>({
+      coordinator,
+      filterBy: twinFilter,
+      query: ({ where }) =>
+        Query.from('t')
+          .select({ n: count() })
+          .where(where, sql`weight >= 0`),
+    });
+    await settle(0);
+    queries[1]!.resolve(6);
+    filterBy.update(sport('swim'));
+    twinFilter.update(sport('swim'));
+    await settle(0);
+    expect(builds).toHaveLength(1);
+    builds[0]!.resolve();
+    await settle(0);
+    // Identical reads share one database query.
+    queries[2]!.resolve(4);
+    await settle(0);
+    expect(twin.store.state).toMatchObject({ status: 'success', values: { n: 4 } });
+
+    // One client finds the table gone; the twin's next update joins the rebuild.
+    filterBy.update(sport('run'));
+    await settle(0);
+    queries[3]!.reject(
+      new ConnectorError('table not found', {
+        code: ConnectorErrorCode.TableNotFound,
+        reference: ['mosaic', 'preagg_1'],
+      }),
+    );
+    await settle(0);
+    expect(builds).toHaveLength(2);
+    twinFilter.update(sport('run'));
+    await settle(0);
+    void coordinator.updateClient(twin.mosaicClient, 'SELECT nope');
+    await settle(0);
+    queries[4]!.reject(new Error('boom'));
+    await settle(0);
+    builds[1]!.resolve();
+    await settle(0);
+    queries[5]!.resolve(2);
+    await settle(0);
+
+    expect(queries).toHaveLength(6);
+    expect(client.store.state).toMatchObject({ status: 'success', values: { n: 2 } });
+    expect(twin.store.state.status).toBe('error');
+    twin.destroy();
+    client.destroy();
+  });
+
+  test('a custom query right after a change answered from a table is an error if it fails', async () => {
+    const { coordinator, filterBy, client, builds, queries } = await createHeldClient();
+    filterBy.update(sport('swim'));
+    builds[0]!.resolve();
+    await settle(0);
+    queries[1]!.resolve(4);
+    await settle(0);
+
+    filterBy.update(sport('run'));
+    void coordinator.updateClient(client.mosaicClient, 'SELECT nope');
+    await settle(0);
+    expect(queries).toHaveLength(3);
+    queries[2]!.reject(new Error('boom'));
+    await settle(0);
+    expect(client.store.state.status).toBe('error');
+    client.destroy();
+  });
 
   test('a custom query that fails is an error', async () => {
     const { coordinator, client, queries } = await createHeldClient();
