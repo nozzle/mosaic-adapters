@@ -697,7 +697,7 @@ describe('filterSet.batch', () => {
       });
       set.set(swim);
       const source = $where._resolved[0]!.source;
-      $where.update({ source, value: null, predicate: null, fields: [] } as SelectionClause);
+      $where.update({ source, value: null, predicate: null, fields: [] });
       writes.length = 0;
 
       // No writes: the batch's settle notices the dropped clause before Mosaic

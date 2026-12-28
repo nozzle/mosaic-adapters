@@ -119,5 +119,13 @@ export default defineConfig({
         'react/refs': 'off',
       },
     },
+    {
+      // SqlIdentifier's `declare private _brand` is never read on purpose: it
+      // only makes the class nominally typed.
+      files: ['packages/mosaic-core/src/sql-access.ts'],
+      rules: {
+        'no-unused-private-class-members': 'off',
+      },
+    },
   ],
 });
