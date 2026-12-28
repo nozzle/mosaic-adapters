@@ -136,8 +136,8 @@ export interface WithRecursiveOptions {
  * lineage still resolves the CTE. A self-referencing body has no single base
  * table, so pre-aggregation backs off to the standard query path for it.
  *
- * TEMPORARY: covers the missing `WITH RECURSIVE` support in mosaic-sql. It is
- * removed or aliased once mosaic-sql can render recursive CTEs.
+ * TEMPORARY: mosaic-sql has its own `recursive_cte` since 0.36. Use one or the
+ * other in a query, not both.
  *
  * @example
  * ```ts

@@ -2,7 +2,7 @@
 
 `@uwdata/mosaic-sql`'s public API is missing a few query-building pieces. Without them, apps write to private query fields or cast types, and that code breaks whenever mosaic-sql changes its internals. `@nozzleio/mosaic-core` (and `@nozzleio/react-mosaic`, which re-exports it) ships small typed helpers for these gaps instead.
 
-**These helpers are temporary.** Each one is removed, or becomes an alias, once mosaic-sql ships the equivalent. Mosaic SQL 0.36 ships its own `recursive_cte` and `tableRef`, so prefer those over `withRecursive` and `tableRef` in new code. `selectStarExclude` builds its clause with mosaic-sql's own `star()` and only adds append-without-de-duplication (and quoting for a column named `*`) on top. Some of them depend on mosaic-sql internals (`_with`, `_select`), so the package's tests pin the exact SQL each one renders. A mosaic-sql upgrade that changes those internals fails the tests instead of breaking your queries.
+**These helpers are temporary.** Each one is removed, or becomes an alias, once mosaic-sql ships the equivalent. Mosaic SQL 0.36 ships its own `recursive_cte` and `tableRef`, so prefer those over `withRecursive` and `tableRef` in new code. Do not mix `withRecursive` and `recursive_cte` in one query. `selectStarExclude` builds its clause with mosaic-sql's own `star()` and only adds append-without-de-duplication (and quoting for a column named `*`) on top. Some of them depend on mosaic-sql internals (`_with`, `_select`), so the package's tests pin the exact SQL each one renders. A mosaic-sql upgrade that changes those internals fails the tests instead of breaking your queries.
 
 | Helper                                    | Gap it covers                                              | Renders                                 |
 | ----------------------------------------- | ---------------------------------------------------------- | --------------------------------------- |
@@ -81,7 +81,7 @@ tableRef(['main', 'events']); // same, arrays are flattened
 tableRef('main.events'); // "main.events" (one identifier)
 ```
 
-`tableRef` returns a `TableRefNode`, the same node as `new TableRefNode(['main', 'events'])`. Use it anywhere a client accepts a table reference as its `from` / query source (see [concepts](./concepts.md)). It throws if there are no names or a name is empty. mosaic-sql's own `tableRef` returns `undefined` in that case.
+`tableRef` returns a `TableRefNode`, the same node as `new TableRefNode(['main', 'events'])`. Use it anywhere a client accepts a table reference as its `from` / query source (see [concepts](./concepts.md)). It throws if there are no names or a name is empty. mosaic-sql's own `tableRef` returns `undefined` for no names and accepts an empty one.
 
 ## `andOrTrue`
 

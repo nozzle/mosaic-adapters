@@ -615,6 +615,34 @@ describe('falling back from a table', () => {
     },
   );
 
+  test.each([0, 1, 2, 3, 4])(
+    'a change replaced by a refetch %i microtasks after the rebuild settles on the refetch',
+    async (microtasks) => {
+      const { coordinator, filterBy, client, builds, queries } = await createRebuilding();
+      coordinator.maxPendingUpdates = 3;
+      const entry = coordinator.preaggregator.entries.get(client.mosaicClient);
+      const rebuild = entry && 'result' in entry ? entry.result : null;
+
+      builds[1]!.resolve();
+      await rebuild;
+      for (let step = 0; step < microtasks; step += 1) {
+        await Promise.resolve();
+      }
+      filterBy.update(sport('run'));
+      void client.refetch();
+      await settle(0);
+      for (const query of queries) {
+        if (!query.settled) {
+          query.resolve(query.sql.includes('run') ? 2 : 4);
+        }
+      }
+      await settle(0);
+      expect(client.store.state).toMatchObject({ status: 'success', values: { n: 2 } });
+      expect(client.store.state.settled?.query).toContain('run');
+      client.destroy();
+    },
+  );
+
   test('activating another source during the rebuild falls back to the client query', async () => {
     const { filterBy, client, builds, queries } = await createRebuilding();
 
@@ -648,7 +676,104 @@ describe('falling back from a table', () => {
   });
 });
 
+describe('requests made through Mosaic itself', () => {
+  test('building the query to inspect it does not disturb the next update', async () => {
+    const { filterBy, client, builds, queries } = await createHeldClient();
+    filterBy.update(sport('swim'));
+    builds[0]!.resolve();
+    await settle(0);
+    queries[1]!.resolve(4);
+    await settle(0);
+
+    client.mosaicClient.query();
+    filterBy.update(sport('run'));
+    await settle(0);
+    queries[2]!.resolve(2);
+    await settle(0);
+    expect(client.store.state).toMatchObject({ status: 'success', values: { n: 2 } });
+    expect(client.store.state.settled?.query).toBeNull();
+    client.destroy();
+  });
+
+  test('a custom query is one more request: a later refetch supersedes it', async () => {
+    const { coordinator, client, queries, log } = await createHeldClient();
+
+    void coordinator.updateClient(client.mosaicClient, 'SELECT 60 AS n');
+    void client.refetch();
+    await settle(0);
+    queries[1]!.resolve(60);
+    await settle(0);
+    expect(client.store.state.status).toBe('pending');
+    queries[2]!.resolve(5);
+    await settle(0);
+    expect(client.store.state).toMatchObject({ status: 'success', values: { n: 5 } });
+    expect(client.store.state.settled?.query).toBe(queries[2]!.sql);
+    expect(log.some((entry) => entry.n === 60)).toBe(false);
+    client.destroy();
+  });
+
+  test('a custom query that fails is an error', async () => {
+    const { coordinator, client, queries } = await createHeldClient();
+
+    void coordinator.updateClient(client.mosaicClient, 'SELECT nope');
+    await settle(0);
+    queries[1]!.reject(new Error('boom'));
+    await settle(0);
+    expect(client.store.state.status).toBe('error');
+    client.destroy();
+  });
+});
+
 describe('a table built from older Param values', () => {
+  test('its answer never shows when the value changed while the client was disabled', async () => {
+    const { filterBy, $min, client, builds, queries, log } = await createHeldClient();
+    filterBy.update(sport('swim'));
+    builds[0]!.resolve();
+    await settle(0);
+    queries[1]!.resolve(4);
+    await settle(0);
+
+    client.setEnabled(false);
+    $min.update(70);
+    client.setEnabled(true);
+    filterBy.update(sport('run'));
+    for (let round = 0; round < 4; round += 1) {
+      for (const query of queries) {
+        if (!query.settled) {
+          query.resolve(query.sql.includes('preagg_1') ? 99 : 0);
+        }
+      }
+      await settle(0);
+    }
+    expect(client.store.state).toMatchObject({ status: 'success', values: { n: 0 } });
+    expect(log.some((entry) => entry.n === 99)).toBe(false);
+    client.destroy();
+  });
+
+  test('its answer never shows after a reset re-queried the client in between', async () => {
+    const { filterBy, $min, client, builds, queries, log } = await createHeldClient();
+    filterBy.update(sport('swim'));
+    builds[0]!.resolve();
+    await settle(0);
+    queries[1]!.resolve(4);
+    await settle(0);
+
+    $min.update(70);
+    filterBy.reset();
+    filterBy.update(sport('run'));
+    for (let round = 0; round < 4; round += 1) {
+      for (const query of queries) {
+        if (!query.settled) {
+          query.resolve(query.sql.includes('preagg_1') ? 99 : query.sql.includes('run') ? 0 : 3);
+        }
+      }
+      await settle(0);
+    }
+    expect(client.store.state).toMatchObject({ status: 'success', values: { n: 0 } });
+    expect(log.some((entry) => entry.n === 99)).toBe(false);
+    client.destroy();
+  });
+
   test('its answer never shows once the new value waits to be queried', async () => {
     const db = await createAthletesDb();
     const filterBy = Selection.crossfilter();

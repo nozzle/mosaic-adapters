@@ -114,8 +114,8 @@ export interface DataClientState<TInputs extends object> {
    * A cancelled main query (`coordinator.cancel()`/`clear()`) is not a
    * failure and never lands here: the store keeps `status: 'pending'` (and
    * its previous `error`) until the next trigger re-queries. Neither is a
-   * failed pre-aggregated update, which the coordinator answers with the
-   * client's own query instead.
+   * failed pre-aggregated update, which the coordinator answers from a
+   * rebuilt table or with the client's own query instead.
    */
   error: Error | null;
   /**
