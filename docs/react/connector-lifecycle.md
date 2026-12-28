@@ -158,7 +158,7 @@ Tear a connection down in this order:
 3. **`coordinator.clear()`** — cancel what is still queued or in flight and drop the cache.
 4. **Terminate the worker** — `_db.terminate()`, only if DuckDB started.
 
-Steps 3–4 come last because a coordinator cleared while clients are still connected rejects their queries, and each rejection is logged as an error. The provider above enforces that by unmounting the subtree before disposing, and by deferring disposal to a microtask so it runs after every cleanup in the commit — including when the provider itself unmounts, where React runs cleanups parent-first.
+Steps 3–4 come last because clearing a coordinator disconnects its clients and cancels their queries without telling them: a client still on screen would stay `'pending'`. The provider above enforces that by unmounting the subtree before disposing, and by deferring disposal to a microtask so it runs after every cleanup in the commit — including when the provider itself unmounts, where React runs cleanups parent-first.
 
 Steps 1 and 2 run in the opposite order inside React: effect cleanups run **parent-first**, so a `useTopology` parent is destroyed while its children's clients are still connected, and an app cannot reorder that. It is safe because [topology teardown is silent](../core/selection-topology.md#teardown-is-silent) — owned contexts and FilterSets detach without publishing a clear, so the still-connected children issue no query on their way out.
 
