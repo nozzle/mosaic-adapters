@@ -4,7 +4,8 @@
  * every test pins the exact SQL a helper renders. A mosaic-sql upgrade that
  * changes those internals fails here. The "upstream gaps" block pins the
  * mosaic-sql behaviour each helper exists for; a failure there is the cue to
- * remove or alias the helper.
+ * remove or alias the helper. `tableRef` and `withRecursive` have no gap left:
+ * mosaic-sql 0.36 exports its own `tableRef` and `recursive_cte`.
  */
 import { createAthletesDb } from '@nozzleio/test-support/duckdb';
 import type { TestDb } from '@nozzleio/test-support/duckdb';
@@ -192,8 +193,9 @@ describe('withRecursive', () => {
       throw new Error(`expected pre-aggregation info, received ${String(info)}`);
     }
     expect(String(info.create)).toMatch(/^WITH RECURSIVE "src" AS \(SELECT \* FROM "athletes"\) /);
-    expect(String(info.query(clause))).toMatch(/FROM "mosaic"."preagg_[0-9a-f]+"/);
+    // The connector names the table, so it is known once the build is done.
     await info.result;
+    expect(String(info.query(clause))).toMatch(/FROM "memory"."mosaic"."preagg_[0-9a-f]+"/);
 
     const optimized = await rows(Query.from(info.query(clause)).select('*').orderby(asc('weight')));
     const direct = await rows(
@@ -321,8 +323,9 @@ describe('selectStarExclude', () => {
       throw new Error(`expected pre-aggregation info, received ${String(info)}`);
     }
     expect(String(info.create)).toContain('SELECT * EXCLUDE ("name") FROM "athletes"');
-    expect(String(info.query(clause))).toMatch(/FROM "mosaic"."preagg_[0-9a-f]+"/);
+    // The connector names the table, so it is known once the build is done.
     await info.result;
+    expect(String(info.query(clause))).toMatch(/FROM "memory"."mosaic"."preagg_[0-9a-f]+"/);
 
     const optimized = await rows(Query.from(info.query(clause)).select('*').orderby(asc('weight')));
     const direct = await rows(
@@ -530,10 +533,6 @@ describe('andOrTrue', () => {
  * upgrade, mosaic-sql ships the equivalent: remove or alias the helper.
  */
 describe('upstream gaps', () => {
-  test('mosaic-sql does not export a tableRef helper', () => {
-    expect('tableRef' in mSql).toBe(false);
-  });
-
   test('mosaic-sql renders an empty and() as an empty string', () => {
     expect(String(and())).toBe('');
   });
@@ -541,10 +540,6 @@ describe('upstream gaps', () => {
   // `selectStarExclude` passes an excluded `*` as a custom node for this.
   test('mosaic-sql renders an excluded column named * as the bare wildcard', () => {
     expect(String(star(null, { exclude: ['*'] }))).toBe('* EXCLUDE (*)');
-  });
-
-  test('mosaic-sql has no recursive CTE flag', () => {
-    expect(Object.keys(cte('t', countToThree()))).not.toContain('recursive');
   });
 
   // `selectStarExclude` appends its star directly instead of going through

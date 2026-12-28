@@ -142,8 +142,9 @@ describe('build-time SQL pinning', () => {
   test('a consolidated request queued behind other work keeps the build-time Param value, and so does its cached result', async () => {
     // Consolidation and the client-side cache are on, as by default.
     const { coordinator, requests } = createControlledCoordinator({ consolidate: true });
-    // An open exec blocks the query manager's queue, so the consolidated
-    // request is only rendered for sending after the Param changed.
+    // An open exec of raw SQL may write any table, so the query manager holds
+    // the consolidated request back; it is only rendered for sending after the
+    // Param changed.
     void coordinator.exec('SELECT 1');
     expect(requests).toHaveLength(1);
     const limit = new Param(5);
@@ -164,9 +165,10 @@ describe('build-time SQL pinning', () => {
     await settle(10);
     expect(requests).toHaveLength(1);
 
+    // Once the exec is done, the merged request and the newer one go out.
     requests[0]!.resolve([]);
     await waitFor(() => {
-      expect(requests).toHaveLength(2);
+      expect(requests).toHaveLength(3);
     });
     const merged = requests[1]!;
     expect(merged.sql).toContain('FROM "athletes"');
@@ -175,9 +177,6 @@ describe('build-time SQL pinning', () => {
     expect(merged.sql).toContain('max("weight")');
 
     merged.resolve([{ col0: 11, col1: 90 }]);
-    await waitFor(() => {
-      expect(requests).toHaveLength(3);
-    });
     expect(requests[2]!.sql).toContain('count(*) + 10');
     requests[2]!.resolve([{ athletes: 16 }]);
     await waitFor(() => {

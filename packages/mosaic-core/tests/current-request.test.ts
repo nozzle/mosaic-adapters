@@ -23,6 +23,8 @@ interface ControlledDb {
   coordinator: Coordinator;
   /** Every request that reached the connector, in submission order. */
   requests: Array<Deferred>;
+  /** The promise of every `coordinator.query()` call, to cancel it by. */
+  issued: Array<Promise<unknown>>;
   /** Most recent request whose SQL contains `needle`. */
   find: (needle: string) => Deferred;
 }
@@ -46,9 +48,17 @@ function createControlledDb(): ControlledDb {
     cache: false,
     preagg: { enabled: false },
   });
+  const issued: Array<Promise<unknown>> = [];
+  const query = coordinator.query.bind(coordinator);
+  coordinator.query = (...args) => {
+    const result = query(...args);
+    issued.push(result);
+    return result;
+  };
   return {
     coordinator,
     requests,
+    issued,
     find: (needle) => {
       const match = [...requests].reverse().find((r) => r.sql.includes(needle));
       if (!match) {
@@ -184,7 +194,7 @@ describe('current-request guarantee', () => {
     client.destroy();
   });
 
-  test('the newest request failing surfaces immediately, and the older late success is dropped', async () => {
+  test('the newest request failing surfaces once the older one has answered, whose result is dropped', async () => {
     const db = createControlledDb();
     const filterBy = Selection.intersect();
     const client = createValuesClient<Totals>({
@@ -192,23 +202,27 @@ describe('current-request guarantee', () => {
       filterBy,
       query: ({ where }) => totalsQuery(where),
     });
+    const log = recordTransitions(client);
     await settle(0);
 
     filterBy.update(swimClause());
     await settle(0);
     expect(db.requests).toHaveLength(2);
 
-    // Errors reject out of order: the newer request fails while the older is
-    // still open. It is matched by SQL, not FIFO position.
+    // The coordinator delivers a client's errors in request order, like its
+    // results: the newer failure waits for the older request.
     db.find('swim').reject(new Error('boom'));
     await settle(0);
-    expect(client.store.state.status).toBe('error');
-    expect(client.store.state.error).toBeInstanceOf(QueryError);
+    expect(client.store.state.status).toBe('pending');
+    expect(client.store.state.error).toBeNull();
 
     db.requests[0]!.resolve([{ total: 6 }]);
     await settle(0);
     expect(client.store.state.status).toBe('error');
+    expect(client.store.state.error).toBeInstanceOf(QueryError);
+    expect((client.store.state.error as QueryError).sql).toContain('swim');
     expect(client.store.state.values).toBeUndefined();
+    expect(log.some((s) => s.total === 6)).toBe(false);
 
     client.destroy();
   });
@@ -262,7 +276,7 @@ describe('current-request guarantee', () => {
       });
     }
 
-    test('an older request failing after the Param changed is matched to its own SQL, not the newer one', async () => {
+    test('an older request failing after the Param changed is dropped', async () => {
       const db = createControlledDb();
       const limit = new Param(1);
       const client = paramClient(db, limit);
@@ -276,10 +290,7 @@ describe('current-request guarantee', () => {
       expect(db.requests[0]!.sql).toContain('n = 1');
       expect(db.requests[1]!.sql).toContain('n = 2');
 
-      // The older request fails while the newer is still open. Upstream wraps
-      // the failure from the query object it sent; its SQL must still read as
-      // the build-time `n = 1`, so the failure is attributed to the
-      // superseded request and dropped.
+      // The older request fails while the newer is still open.
       db.requests[0]!.reject(new Error('boom'));
       await settle(0);
       expect(client.store.state.status).toBe('pending');
@@ -295,7 +306,7 @@ describe('current-request guarantee', () => {
       client.destroy();
     });
 
-    test('an older request cancelled after the Param changed is matched to its own SQL, not the newer one', async () => {
+    test('an older request cancelled after the Param changed is dropped', async () => {
       const db = createControlledDb();
       const limit = new Param(1);
       const client = paramClient(db, limit);
@@ -307,10 +318,9 @@ describe('current-request guarantee', () => {
       await settle(0);
       expect(db.requests).toHaveLength(2);
 
-      // Cancel the older request at the query manager (oldest pending first).
-      const [older] = db.coordinator.manager.pendingResults;
-      expect(older).toBeDefined();
-      db.coordinator.cancel([older!]);
+      // Cancel the older request; its rejection is delivered first.
+      expect(db.issued).toHaveLength(2);
+      db.coordinator.cancel([db.issued[0]!]);
       await settle(0);
       expect(client.store.state.status).toBe('pending');
       expect(client.store.state.error).toBeNull();
@@ -335,15 +345,12 @@ describe('current-request guarantee', () => {
       expect(db.requests).toHaveLength(2);
 
       db.requests[1]!.reject(new Error('boom'));
+      db.requests[0]!.resolve([{ total: 1 }]);
       await settle(0);
       expect(client.store.state.status).toBe('error');
       const error = client.store.state.error;
       expect(error).toBeInstanceOf(QueryError);
       expect((error as QueryError).sql).toContain('n = 2');
-
-      db.requests[0]!.resolve([{ total: 1 }]);
-      await settle(0);
-      expect(client.store.state.status).toBe('error');
       expect(client.store.state.values).toBeUndefined();
 
       client.destroy();
@@ -351,8 +358,9 @@ describe('current-request guarantee', () => {
 
     test('a request queued behind other work is sent with its build-time SQL', async () => {
       const db = createControlledDb();
-      // An open exec blocks the query manager's queue, so the client's
-      // requests are only stringified for sending after the Param changed.
+      // An open exec of raw SQL may write any table, so the query manager holds
+      // the client's requests back; they are only rendered for sending after
+      // the Param changed.
       void db.coordinator.exec('SELECT 1');
       expect(db.requests).toHaveLength(1);
       const limit = new Param(1);
@@ -363,15 +371,15 @@ describe('current-request guarantee', () => {
       await settle(0);
       expect(db.requests).toHaveLength(1);
 
+      // Once the exec is done, both reads go out together.
       db.requests[0]!.resolve([]);
       await settle(0);
-      expect(db.requests).toHaveLength(2);
+      expect(db.requests).toHaveLength(3);
       expect(db.requests[1]!.sql).toContain('n = 1');
+      expect(db.requests[2]!.sql).toContain('n = 2');
 
       db.requests[1]!.resolve([{ total: 1 }]);
       await settle(0);
-      expect(db.requests).toHaveLength(3);
-      expect(db.requests[2]!.sql).toContain('n = 2');
       expect(client.store.state.status).toBe('pending');
 
       db.requests[2]!.resolve([{ total: 2 }]);
@@ -497,9 +505,8 @@ describe('cancellation of the current request', () => {
     expect(db.requests).toHaveLength(1);
     expect(client.store.state.status).toBe('pending');
 
-    const [current] = db.coordinator.manager.pendingResults;
-    expect(current).toBeDefined();
-    db.coordinator.cancel([current!]);
+    expect(db.issued).toHaveLength(1);
+    db.coordinator.cancel([db.issued[0]!]);
     await settle(0);
     expect(client.store.state.status).toBe('pending');
     expect(client.store.state.error).toBeNull();

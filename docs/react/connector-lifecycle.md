@@ -145,6 +145,8 @@ function disposeConnection(connection: Connection): void {
 }
 ```
 
+If you write your own connector, it must also answer `preagg` requests, which Mosaic 0.36 uses to build pre-aggregated tables: for `{ type: 'preagg', sql }`, create a table from the SELECT in `sql` and resolve to `{ reference }`, the table's name parts (`['memory', 'mosaic', 'preagg_c92f']`). The same query should give the same table. Mosaic's own `wasmConnector` does this in the browser, and its `restConnector` passes the request on, so the data server must be 0.36 or newer too. A connector that rejects `preagg` requests still works: the coordinator logs a warning and falls back to each client's own query. To skip the attempt, construct the coordinator with `preagg: { enabled: false }`. See Mosaic's [connector reference](https://idl.uw.edu/mosaic/api/core/connectors.html).
+
 Retry and reconnect are app policy layered on top: a remote backend that goes away is exactly the case `recreate()` exists for. Wire a health-check ping (or your own connector's error handling) to call `recreate()`, and the connection-identity keying below does the rest — the whole page rebuilds against a fresh coordinator. The library takes no stance on _when_ to retry (immediate, backoff, user-triggered "Reconnect" button); that decision is yours.
 
 ## Teardown order
@@ -156,7 +158,7 @@ Tear a connection down in this order:
 3. **`coordinator.clear()`** — cancel what is still queued or in flight and drop the cache.
 4. **Terminate the worker** — `_db.terminate()`, only if DuckDB started.
 
-Steps 3–4 come last because a coordinator cleared while clients are still connected rejects their queries, and each rejection is logged as an error. The provider above enforces that by unmounting the subtree before disposing, and by deferring disposal to a microtask so it runs after every cleanup in the commit — including when the provider itself unmounts, where React runs cleanups parent-first.
+Steps 3–4 come last because clearing a coordinator disconnects its clients and cancels their queries without telling them: a client still on screen would stay `'pending'`. The provider above enforces that by unmounting the subtree before disposing, and by deferring disposal to a microtask so it runs after every cleanup in the commit — including when the provider itself unmounts, where React runs cleanups parent-first.
 
 Steps 1 and 2 run in the opposite order inside React: effect cleanups run **parent-first**, so a `useTopology` parent is destroyed while its children's clients are still connected, and an app cannot reorder that. It is safe because [topology teardown is silent](../core/selection-topology.md#teardown-is-silent) — owned contexts and FilterSets detach without publishing a clear, so the still-connected children issue no query on their way out.
 

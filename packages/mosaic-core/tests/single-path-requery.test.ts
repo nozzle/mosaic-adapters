@@ -14,10 +14,9 @@
 import { rowsToIPC, settle } from '@nozzleio/test-support/duckdb';
 import { Coordinator, Param, Selection, clausePoint } from '@uwdata/mosaic-core';
 import type {
-  ArrowQueryRequest,
   ClauseSource,
   Connector,
-  ExecQueryRequest,
+  ConnectorRequest,
   SelectionClause,
 } from '@uwdata/mosaic-core';
 import { Query, count, gte, sql } from '@uwdata/mosaic-sql';
@@ -33,8 +32,10 @@ interface Deferred {
 
 interface CountingDb {
   coordinator: Coordinator;
-  /** SQL of every request that reached the connector, in submission order. */
+  /** SQL of every query that reached the connector, in submission order. */
   requests: Array<string>;
+  /** The SELECT of every pre-aggregated table the connector was asked to build. */
+  builds: Array<string>;
   /** Requests held open (only when `hold` is set). */
   held: Array<Deferred>;
   /** Hold every later request open until resolved through `held`. */
@@ -46,10 +47,15 @@ function createCountingDb({
   cache = false,
 }: { preagg?: boolean; cache?: boolean } = {}): CountingDb {
   const requests: Array<string> = [];
+  const builds: Array<string> = [];
   const held: Array<Deferred> = [];
   let holding = false;
   const connector = {
-    query(request: ArrowQueryRequest | ExecQueryRequest) {
+    query(request: ConnectorRequest) {
+      if (request.type === 'preagg') {
+        builds.push(request.sql);
+        return Promise.resolve({ reference: ['mosaic', `preagg_${builds.length}`] });
+      }
       requests.push(request.sql);
       const bytes = rowsToIPC([{ n: 1 }]);
       if (!holding) {
@@ -69,6 +75,7 @@ function createCountingDb({
   return {
     coordinator,
     requests,
+    builds,
     held,
     hold: () => {
       holding = true;
@@ -268,13 +275,12 @@ describe('filterBy + Param in one tick, pre-aggregation off', () => {
     client.destroy();
   });
 
-  test('builds from the resolved clause list while a newer update is queued', async () => {
+  test('two changes in one tick build one query from the newest, whatever a sibling has in flight', async () => {
     const db = createCountingDb();
     const filterBy = Selection.crossfilter();
-    // An upstream-path sibling on the same Selection: its `updateSelection`
-    // listener keeps the Selection's dispatch pending until its query
-    // answers, so a second update in the meantime is queued and `.clauses`
-    // lags behind `_resolved`.
+    // An upstream-path sibling on the same Selection, its query held open. The
+    // coordinator updates each client on its own, so it does not delay the
+    // Selection's dispatch to this client.
     const sibling = createValuesClient<{ n: number }>({
       coordinator: db.coordinator,
       filterBy,
@@ -283,28 +289,21 @@ describe('filterBy + Param in one tick, pre-aggregation off', () => {
     const { client } = await createReady({ filterStable: false }, db, filterBy);
     db.hold();
     const before = db.requests.length;
+    const issued = () => db.requests.slice(before).filter((query) => query.includes('"t"'));
 
     filterBy.update(weightClause(70));
     filterBy.update(weightClause(80));
     await settle(0);
+    expect(issued()).toHaveLength(1);
+    expect(issued()[0]).toContain('80');
 
-    const issued = db.requests.slice(before).filter((query) => query.includes('"t"'));
-    expect(issued).toHaveLength(1);
-    expect(issued[0]).toContain('80');
-
-    for (const request of db.held.splice(0)) {
-      request.resolve();
-    }
+    // The client settles while the sibling still waits.
+    db.held.find((request) => request.sql === issued()[0])!.resolve();
     await settle(0);
-    for (const request of db.held.splice(0)) {
-      request.resolve();
-    }
-    await settle(0);
-    // Once the queued value dispatches, the client re-queries once more with
-    // the same SQL (`cache: false`, so it reaches the connector).
-    const after = db.requests.slice(before).filter((query) => query.includes('"t"'));
-    expect(after).toEqual([issued[0], issued[0]]);
-    expect(client.store.state.settled?.query).toBe(issued[0]);
+    expect(client.store.state.status).toBe('success');
+    expect(client.store.state.settled?.query).toBe(issued()[0]);
+    expect(sibling.store.state.status).toBe('pending');
+    expect(issued()).toHaveLength(1);
 
     sibling.destroy();
     client.destroy();
@@ -335,17 +334,9 @@ describe('filterBy + Param in one tick, pre-aggregation off', () => {
     client.destroy();
   });
 
-  test('the same Selection as filterBy and havingBy reads the resolved clause list for both while a newer update is queued', async () => {
+  test('the same Selection as filterBy and havingBy pairs WHERE and HAVING from the newest of two changes', async () => {
     const db = createCountingDb();
     const shared = Selection.crossfilter();
-    // A held upstream-path sibling keeps the shared Selection's dispatch
-    // pending, so `.clauses` lags behind `_resolved` (see the WHERE-only
-    // case above).
-    const sibling = createValuesClient<{ n: number }>({
-      coordinator: db.coordinator,
-      filterBy: shared,
-      query: ({ where }) => Query.from('sibling').select({ n: count() }).where(where),
-    });
     const client = createValuesClient<{ n: number }>({
       coordinator: db.coordinator,
       filterBy: shared,
@@ -356,33 +347,18 @@ describe('filterBy + Param in one tick, pre-aggregation off', () => {
     });
     await settle(0);
     expect(client.store.state.status).toBe('success');
-    db.hold();
     const before = db.requests.length;
 
     shared.update(weightClause(70));
     shared.update(weightClause(80));
     await settle(0);
 
-    const issued = db.requests.slice(before).filter((query) => query.includes('"t"'));
+    const issued = db.requests.slice(before);
     expect(issued).toHaveLength(1);
     expect(issued[0]).toMatch(/WHERE[\s\S]*80[\s\S]*HAVING[\s\S]*80/);
     expect(issued[0]).not.toContain('70');
-
-    for (const request of db.held.splice(0)) {
-      request.resolve();
-    }
-    await settle(0);
-    for (const request of db.held.splice(0)) {
-      request.resolve();
-    }
-    await settle(0);
-    // The queued dispatch re-queries with the same SQL; every query this
-    // client issued pairs WHERE and HAVING from one snapshot.
-    const after = db.requests.slice(before).filter((query) => query.includes('"t"'));
-    expect(after).toEqual([issued[0], issued[0]]);
     expect(client.store.state.settled?.query).toBe(issued[0]);
 
-    sibling.destroy();
     client.destroy();
   });
 
@@ -503,9 +479,7 @@ describe('pre-aggregation enabled', () => {
     await settle(0);
 
     const issued = db.requests.slice(before);
-    expect(issued.some((query) => query.includes('CREATE TABLE IF NOT EXISTS "mosaic".'))).toBe(
-      true,
-    );
+    expect(db.builds).toHaveLength(1);
     expect(issued.some((query) => /SELECT[\s\S]*FROM "mosaic"\./.test(query))).toBe(true);
     const base = issued.filter((query) => /FROM "t"/.test(query) && query.includes('swim'));
     expect(base).toHaveLength(1);
@@ -525,8 +499,8 @@ describe('pre-aggregation enabled', () => {
 
     // Three moves of the same brush: the eligible client builds its
     // materialized table once and answers every move from it. The coalesced
-    // sibling's selection-driven re-queries must not clear the coordinator's
-    // optimizer state (upstream `Coordinator.requestQuery` would).
+    // sibling re-queries through upstream `Coordinator.requestQuery`, which
+    // drops only its own client's pre-aggregation entry.
     for (const value of ['swim', 'run', 'bike']) {
       filterBy.update(clausePoint('sport', value, { source: sport }));
       await settle(0);
@@ -535,13 +509,10 @@ describe('pre-aggregation enabled', () => {
     }
 
     const issued = db.requests.slice(before);
-    const created = issued.filter((query) =>
-      query.includes('CREATE TABLE IF NOT EXISTS "mosaic".'),
-    );
-    expect(created).toHaveLength(1);
+    expect(db.builds).toHaveLength(1);
     const materialized = issued.filter((query) => /SELECT[\s\S]*FROM "mosaic"\./.test(query));
     expect(materialized).toHaveLength(3);
-    const base = issued.filter((query) => /FROM "t"/.test(query) && !query.includes('CREATE'));
+    const base = issued.filter((query) => /FROM "t"/.test(query));
     expect(base).toHaveLength(3);
     expect(base[2]).toContain('bike');
     expect(coalesced.store.state.settled?.query).toBe(base[2]);
@@ -576,13 +547,10 @@ describe('pre-aggregation enabled', () => {
     }
 
     const issued = db.requests.slice(before);
-    const created = issued.filter((query) =>
-      query.includes('CREATE TABLE IF NOT EXISTS "mosaic".'),
-    );
-    expect(created).toHaveLength(1);
+    expect(db.builds).toHaveLength(1);
     const entry = db.coordinator.preaggregator.entries.get(eligible.mosaicClient);
     expect(entry && 'result' in entry ? entry.result : null).not.toBeNull();
-    const base = issued.filter((query) => /FROM "t"/.test(query) && !query.includes('CREATE'));
+    const base = issued.filter((query) => /FROM "t"/.test(query));
     expect(base).toHaveLength(3);
     expect(coalesced.store.state.settled?.query).toBe(base[2]);
 
@@ -590,7 +558,7 @@ describe('pre-aggregation enabled', () => {
     coalesced.destroy();
   });
 
-  test('a batch that also carries a Param change still clears pre-aggregation, as upstream does', async () => {
+  test("a batch that also carries a Param change keeps a sibling's pre-aggregated table", async () => {
     const db = createCountingDb({ preagg: true });
     const filterBy = Selection.crossfilter();
     const { client: eligible } = await createReady({}, db, filterBy);
@@ -601,14 +569,12 @@ describe('pre-aggregation enabled', () => {
     await settle(0);
     expect(db.coordinator.preaggregator.entries.has(eligible.mosaicClient)).toBe(true);
 
-    // A Param re-query goes through upstream `Coordinator.requestQuery`
-    // (which clears the optimizer's state) whether or not a clause change
-    // shares its batch.
     filterBy.update(clausePoint('sport', 'run', { source: sport }));
     $from.update('2024-02-01');
     await settle(0);
 
-    expect(db.coordinator.preaggregator.entries.size).toBe(0);
+    expect(db.coordinator.preaggregator.entries.has(eligible.mosaicClient)).toBe(true);
+    expect(db.builds).toHaveLength(1);
     const issued = db.requests.at(-1)!;
     expect(issued).toContain('run');
     expect(issued).toContain('2024-02-01');
@@ -631,17 +597,15 @@ describe('pre-aggregation enabled', () => {
     await settle(0);
 
     // The clause is answered from a materialized table (built with the new
-    // Param value); the Param's batched re-query clears pre-aggregation
-    // (upstream `Coordinator.requestQuery`) and queries the base table. The
-    // two SQL statements differ, so both reach the database.
+    // Param value); the Param's batched re-query drops the client's
+    // pre-aggregation entry (upstream `Coordinator.requestQuery`) and queries
+    // the base table. The two SQL statements differ, so both reach the
+    // database.
     const issued = db.requests.slice(before);
     const materialized = issued.filter((query) => /SELECT[\s\S]*FROM "mosaic"\./.test(query));
-    const base = issued.filter((query) => /FROM "t"/.test(query) && !query.includes('CREATE'));
-    const created = issued.filter((query) =>
-      query.includes('CREATE TABLE IF NOT EXISTS "mosaic".'),
-    );
-    expect(created).toHaveLength(1);
-    expect(created[0]).toContain('2024-02-01');
+    const base = issued.filter((query) => /FROM "t"/.test(query));
+    expect(db.builds).toHaveLength(1);
+    expect(db.builds[0]).toContain('2024-02-01');
     expect(materialized).toHaveLength(1);
     expect(base).toHaveLength(1);
     expect(base[0]).toContain('2024-02-01');

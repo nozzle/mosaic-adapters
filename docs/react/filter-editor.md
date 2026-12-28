@@ -54,7 +54,7 @@ function ConditionEditor(props: { id: string; column: string; label: string }) {
 
 ### Applying several specs at once
 
-An editor that applies several rows with one Apply button can wrap the writes in [`filterSet.batch()`](../core/filter-set.md#several-writes-as-one-update-batch-opt-in). It is opt-in. The set then publishes them as one update: one query round, one store update, and one persister write, instead of one per row on crossfilter targets.
+An editor that applies several rows with one Apply button can wrap the writes in [`filterSet.batch()`](../core/filter-set.md#several-writes-as-one-update-batch-opt-in). It is opt-in. The set then publishes them as one update: one query round, one store update, and one persister write, and no query for a state with only some of the rows applied.
 
 ```ts
 const apply = (rows: Array<FilterSpec>, removed: Array<string>) => {

@@ -73,60 +73,25 @@ function freezeValue(value: unknown, memo: Map<object, unknown>): unknown {
 }
 
 /**
- * Freeze a built main query at its build-time SQL, `sql`, without mutating
- * the consumer's query object.
+ * Freeze a built main query at the Param values it was built with, without
+ * mutating the consumer's query object.
  *
  * A query that interpolates a live Param (``sql`… ${param}` ``,
  * `column(param)`, …) re-renders with the Param's *current* value every
- * time it is stringified. Upstream renders the query
- * object again long after the build: at send time (`QueryManager.submit`),
- * when it wraps a failure (`Coordinator.updateClient` builds the
- * `QueryError` from it), when the query consolidator merges it with other
- * queries (`clone()` plus its SELECT expressions, rendered when the merged
- * request is sent) and when it caches a result by SQL. A Param change while
- * a request is queued or in flight would make that request read as the
- * newer one — its `QueryError.sql` would match the newer in-flight entry,
- * and its result could be sent and cached under SQL it was not computed
- * from.
+ * time it is stringified. Upstream renders the query object long after the
+ * build: when it sends the request (`QueryManager.submit`), when it wraps a
+ * failure (`Coordinator.updateClient`), when the query consolidator merges it
+ * with other queries, and when it caches a result by SQL. Without freezing, a
+ * Param change while a request is queued would send and cache the older
+ * request under the newer SQL, and report its failure with SQL it never ran.
  *
- * Two layers keep every rendering at the build-time text:
- * 1. Every `ParamNode` in the AST is rebound to a snapshot of its Param's
- *    value (copy-on-write: only the nodes on the path to a Param are
- *    copied, the rest is shared). Anything upstream derives from the query
- *    — `clone()`, `deepClone`, SELECT expressions read by the consolidator
- *    or the pre-aggregator — renders the build-time values, while
- *    `instanceof` checks and AST reads keep working.
- * 2. The returned root is a per-build shallow copy (same prototype, same
- *    own fields) with a non-enumerable own `toString` that returns `sql`
- *    when called without a code generator. This guarantees the request SQL
- *    and `QueryError.sql` equal the SQL recorded for the request even if a
- *    Param hides somewhere the walk cannot see (a Param passed as a raw
- *    literal value, for instance). An explicit code-generator argument
- *    renders the frozen AST through it.
- *
- * Assumption (re-check when bumping the Mosaic peer range): upstream query
- * `clone()` copies only own enumerable fields (`Object.assign(new
- * SelectQuery(), this)`, rest-spread for `PivotQuery` / `SetOperation`), so
- * a clone drops the pinned `toString` and is an ordinary query over the
- * frozen AST. A plain `Object.create(query)` view would clone to an empty
- * query, since all of its fields would live on the prototype.
+ * Every `ParamNode` in the AST is rebound to a snapshot of its Param's value.
+ * The copy is copy-on-write: only the nodes on the path to a Param are copied,
+ * and a query without Params is returned as is. The result is an ordinary
+ * query, so everything upstream derives from it (`clone()`, `deepClone`, the
+ * expressions the consolidator and the pre-aggregator read, any SQL dialect)
+ * renders the build-time values.
  */
-export function freezeQuerySql(query: MosaicQuery, sql: string): MosaicQuery {
-  const frozen = freezeValue(query, new Map()) as MosaicQuery;
-  const pinned = Object.assign(
-    Object.create(Object.getPrototypeOf(frozen) as object) as MosaicQuery,
-    frozen,
-  );
-  Object.defineProperty(pinned, 'toString', {
-    configurable: true,
-    enumerable: false,
-    writable: true,
-    value: (visitor?: Parameters<MosaicQuery['toString']>[0]): string => {
-      if (visitor === undefined) {
-        return sql;
-      }
-      return frozen.toString(visitor);
-    },
-  });
-  return pinned;
+export function freezeQueryParams(query: MosaicQuery): MosaicQuery {
+  return freezeValue(query, new Map()) as MosaicQuery;
 }

@@ -9,7 +9,8 @@
  * fails loudly there instead of in an app.
  *
  * TEMPORARY: each helper is removed, or becomes an alias, once mosaic-sql
- * ships the equivalent. `selectStarExclude` builds its clause with
+ * ships the equivalent. mosaic-sql 0.36 does so for `tableRef` and
+ * `withRecursive` (its `recursive_cte`). `selectStarExclude` builds its clause with
  * mosaic-sql's `star()` and only adds append-without-de-duplication (and
  * quoting for a column named `*`) on top.
  * Keep these minimal; don't grow them into a SQL layer.
@@ -47,8 +48,8 @@ const CUSTOM_NODE_TYPE = 'CUSTOM';
 /**
  * The first entry of a WITH clause that renders `RECURSIVE "name" AS (…)`.
  *
- * mosaic-sql always renders a WITH clause as `WITH <entries>` and has no
- * RECURSIVE flag. DuckDB reads `WITH RECURSIVE` as a property of the whole
+ * mosaic-sql renders `RECURSIVE` only for a CTE made with its own
+ * `recursive_cte` (0.36 and later), which this helper predates. DuckDB reads `WITH RECURSIVE` as a property of the whole
  * clause, so prefixing the first entry is enough.
  *
  * It is still a `WithClauseNode` with a real `name` and `query`, so Mosaic's
@@ -135,8 +136,8 @@ export interface WithRecursiveOptions {
  * lineage still resolves the CTE. A self-referencing body has no single base
  * table, so pre-aggregation backs off to the standard query path for it.
  *
- * TEMPORARY: covers the missing `WITH RECURSIVE` support in mosaic-sql. It is
- * removed or aliased once mosaic-sql can render recursive CTEs.
+ * TEMPORARY: mosaic-sql has its own `recursive_cte` since 0.36. Use one or the
+ * other in a query, not both.
  *
  * @example
  * ```ts
@@ -278,17 +279,16 @@ export function sqlFromParts(
 
 /**
  * Builds a mosaic-sql table reference: `tableRef('main', 'events')` renders
- * `"main"."events"`. Like mosaic-sql's internal `tableRef`, nested arrays are
+ * `"main"."events"`. Like mosaic-sql's own `tableRef`, nested arrays are
  * flattened, so `tableRef(['main', 'events'])` is the same reference. A single
  * name is always one identifier: `tableRef('main.events')` renders
  * `"main.events"`.
  *
- * Unlike the internal helper, which returns `undefined` for no names, this
+ * Unlike mosaic-sql's helper, which returns `undefined` for no names, this
  * throws on an empty list or an empty name, so the result is always a
  * `TableRefNode`.
  *
- * TEMPORARY: mosaic-sql exports `TableRefNode` but not its `tableRef` helper.
- * This is removed or aliased once mosaic-sql exports it.
+ * TEMPORARY: mosaic-sql exports its own `tableRef` since 0.36.
  */
 export function tableRef(...names: ReadonlyArray<string | ReadonlyArray<string>>): TableRefNode {
   const parts = names.flat();
