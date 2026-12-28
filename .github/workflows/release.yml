@@ -56,6 +56,28 @@ jobs:
         with:
           publish-plan-artifact-id: ${{ steps.select-mode.outputs.publish-plan-artifact-id }}
 
+  # The release PR skips the PR checks, so this is where e2e runs against
+  # everything combined on main. It gates publishing, not the release PR.
+  e2e:
+    name: E2E
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read # to check out the repo
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Tools
+        uses: $/.github/actions/setup
+
+      # Browsers are installed fresh, with no cache that could be poisoned.
+      - name: Run e2e tests
+        run: pnpm run test:e2e:all
+
   version:
     name: Version
     needs: ci
@@ -84,7 +106,7 @@ jobs:
 
   publish:
     name: Publish
-    needs: ci
+    needs: [ci, e2e]
     if: needs.ci.outputs.mode == 'publish'
     runs-on: ubuntu-latest
     timeout-minutes: 15
