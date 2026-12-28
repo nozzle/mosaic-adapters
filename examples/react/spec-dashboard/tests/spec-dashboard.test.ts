@@ -187,6 +187,59 @@ async function brushProteinScatter(page: Page): Promise<void> {
   await page.mouse.up();
 }
 
+/**
+ * Holds the volume histogram's bin query at the DuckDB worker boundary until the
+ * returned function is called, so a test can act before the plot's first render.
+ * Call before navigating.
+ */
+async function holdVolumeHistogramQuery(page: Page): Promise<{
+  waitUntilHeld: () => Promise<void>;
+  release: () => Promise<void>;
+}> {
+  await page.addInitScript(() => {
+    const held: Array<() => void> = [];
+    let holding = true;
+    // oxlint-disable-next-line typescript/unbound-method -- invoked with an explicit `this` below
+    const postMessage = Worker.prototype.postMessage;
+    Worker.prototype.postMessage = function (this: Worker, ...args: Array<unknown>) {
+      const send = () => Reflect.apply(postMessage, this, args);
+      const payload = (args[0] as { data?: unknown } | null)?.data;
+      // Only a binned mark selects its bin edges as "x1" / "x2".
+      const isHistogram =
+        Array.isArray(payload) &&
+        payload.some((part) => typeof part === 'string' && part.includes('AS "x1"'));
+      if (holding && isHistogram) {
+        held.push(send);
+        return;
+      }
+      send();
+    };
+    Object.assign(window, {
+      heldHistogramQueries: () => held.length,
+      releaseHistogramQueries: () => {
+        holding = false;
+        for (const send of held.splice(0)) {
+          send();
+        }
+      },
+    });
+  });
+  return {
+    waitUntilHeld: async () => {
+      await page.waitForFunction(
+        () =>
+          (window as unknown as { heldHistogramQueries: () => number }).heldHistogramQueries() > 0,
+        undefined,
+        { timeout: 90_000 },
+      );
+    },
+    release: () =>
+      page.evaluate(() =>
+        (window as unknown as { releaseHistogramQueries: () => void }).releaseHistogramQueries(),
+      ),
+  };
+}
+
 function summaryRows(page: Page, id: string): Locator {
   return page.getByTestId(id).locator('tbody tr');
 }
@@ -297,6 +350,37 @@ test.describe('spec-driven dashboard', () => {
     // catalog/vgplot race noise on the console.
     expect(pageErrors).toEqual([]);
     expect(badConsole).toEqual([]);
+  });
+
+  test('(a2) resizing and expanding a plot before it has data does not throw', async ({ page }) => {
+    const pageErrors: Array<string> = [];
+    page.on('pageerror', (error) => pageErrors.push(error.message));
+    const histogramQuery = await holdVolumeHistogramQuery(page);
+
+    await page.goto('/?spec=questions');
+    await histogramQuery.waitUntilHeld();
+    const plot = page.getByTestId('vgplot-volume_brush-plot');
+    const svg = plot.locator('svg');
+    await page.setViewportSize({ width: 1000, height: 720 });
+    await page.getByTestId('vgplot-volume_brush-toggle').click();
+    await expect(page.getByTestId('vgplot-volume_brush')).toHaveAttribute('data-expanded', 'true');
+    // The widget applies a new width one animation frame after it is observed.
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) => {
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+        }),
+    );
+    await expect(svg).toHaveCount(0);
+
+    // The first render uses the geometry applied while the query was pending.
+    await histogramQuery.release();
+    await expect(svg).toHaveAttribute('height', '380');
+    const plotWidth = await plot.evaluate((element) =>
+      Math.floor(element.getBoundingClientRect().width),
+    );
+    await expect(svg).toHaveAttribute('width', String(plotWidth));
+    expect(pageErrors).toEqual([]);
   });
 
   test('(b) a builder phrase filter cross-filters the page but the opt-out KPI stays constant', async ({

@@ -448,8 +448,9 @@ function VgplotFigure({ widget, context }: VgplotFigureProps): ReactElement {
   useEffect(() => {
     const geometry = geometryFor(plotWidth, expanded);
     geometryRef.current = geometry;
-    const plot = plotInstance(plotElementRef.current);
-    if (plot === undefined) {
+    const element = plotElementRef.current;
+    const plot = plotInstance(element);
+    if (element === null || plot === undefined) {
       return;
     }
     plot.setAttribute('width', geometry.width);
@@ -460,6 +461,12 @@ function VgplotFigure({ widget, context }: VgplotFigureProps): ReactElement {
     plot.setAttribute('marginLeft', geometry.marginLeft);
     plot.setAttribute('xTicks', geometry.xTicks);
     plot.setAttribute('yTicks', geometry.yTicks);
+    // Nothing drawn yet: the first query may still be pending, and rendering a
+    // mark without data throws. vgplot's own first render picks up the
+    // attributes set above.
+    if (element.childElementCount === 0) {
+      return;
+    }
     void plot.render();
   }, [plotWidth, expanded, specError]);
 

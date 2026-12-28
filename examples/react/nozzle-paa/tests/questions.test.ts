@@ -106,6 +106,59 @@ async function gotoDashboard(page: Page): Promise<void> {
   });
 }
 
+/**
+ * Holds the volume histogram's bin query at the DuckDB worker boundary until the
+ * returned function is called, so a test can act before the plot's first render.
+ * Call before navigating.
+ */
+async function holdVolumeHistogramQuery(page: Page): Promise<{
+  waitUntilHeld: () => Promise<void>;
+  release: () => Promise<void>;
+}> {
+  await page.addInitScript(() => {
+    const held: Array<() => void> = [];
+    let holding = true;
+    // oxlint-disable-next-line typescript/unbound-method -- invoked with an explicit `this` below
+    const postMessage = Worker.prototype.postMessage;
+    Worker.prototype.postMessage = function (this: Worker, ...args: Array<unknown>) {
+      const send = () => Reflect.apply(postMessage, this, args);
+      const payload = (args[0] as { data?: unknown } | null)?.data;
+      // Only a binned mark selects its bin edges as "x1" / "x2".
+      const isHistogram =
+        Array.isArray(payload) &&
+        payload.some((part) => typeof part === 'string' && part.includes('AS "x1"'));
+      if (holding && isHistogram) {
+        held.push(send);
+        return;
+      }
+      send();
+    };
+    Object.assign(window, {
+      heldHistogramQueries: () => held.length,
+      releaseHistogramQueries: () => {
+        holding = false;
+        for (const send of held.splice(0)) {
+          send();
+        }
+      },
+    });
+  });
+  return {
+    waitUntilHeld: async () => {
+      await page.waitForFunction(
+        () =>
+          (window as unknown as { heldHistogramQueries: () => number }).heldHistogramQueries() > 0,
+        undefined,
+        { timeout: 90_000 },
+      );
+    },
+    release: () =>
+      page.evaluate(() =>
+        (window as unknown as { releaseHistogramQueries: () => void }).releaseHistogramQueries(),
+      ),
+  };
+}
+
 function summaryRows(page: Page, id: string, expanded = false): Locator {
   return page.getByTestId(`summary-table-${id}${expanded ? '-expanded' : ''}`).locator('tbody tr');
 }
@@ -1247,6 +1300,41 @@ test.describe('people-also-ask dashboard', () => {
     });
   }
 
+  test('the page loads without page errors', async ({ page }) => {
+    const pageErrors: Array<string> = [];
+    page.on('pageerror', (error) => pageErrors.push(error.message));
+
+    await gotoDashboard(page);
+    // The histogram has drawn, so its load-time renders have all run.
+    await expect
+      .poll(async () => page.locator('[data-testid="volume-brush-plot"] rect').count(), {
+        timeout: 30_000,
+      })
+      .toBeGreaterThan(5);
+
+    expect(pageErrors).toEqual([]);
+  });
+
+  test('expanding before the histogram has data draws it at the expanded size', async ({
+    page,
+  }) => {
+    const pageErrors: Array<string> = [];
+    page.on('pageerror', (error) => pageErrors.push(error.message));
+    const histogramQuery = await holdVolumeHistogramQuery(page);
+
+    await page.goto('/');
+    await histogramQuery.waitUntilHeld();
+    const svg = page.locator('[data-testid="volume-brush-plot"] svg');
+    await page.getByTestId('volume-brush-toggle').click();
+    await expect(page.getByTestId('volume-brush-panel')).toHaveAttribute('data-expanded', 'true');
+    await expect(svg).toHaveCount(0);
+
+    await histogramQuery.release();
+    await expect(svg).toHaveAttribute('width', '900');
+    await expect(svg).toHaveAttribute('height', '300');
+    expect(pageErrors).toEqual([]);
+  });
+
   test('the volume-brush panel expands and collapses', async ({ page }) => {
     await gotoDashboard(page);
 
@@ -1257,11 +1345,18 @@ test.describe('people-also-ask dashboard', () => {
       .poll(async () => page.locator('[data-testid="volume-brush-plot"] rect').count())
       .toBeGreaterThan(5);
 
+    const svg = page.locator('[data-testid="volume-brush-plot"] svg');
+    await expect(svg).toHaveAttribute('width', '320');
+
     await page.getByTestId('volume-brush-toggle').click();
     await expect(panel).toHaveAttribute('data-expanded', 'true');
+    await expect(svg).toHaveAttribute('width', '900');
+    await expect(svg).toHaveAttribute('height', '300');
 
     await page.getByTestId('volume-brush-toggle').click();
     await expect(panel).toHaveAttribute('data-expanded', 'false');
+    await expect(svg).toHaveAttribute('width', '320');
+    await expect(svg).toHaveAttribute('height', '90');
   });
 
   test('brushing the volume histogram narrows the page and renders a removable foreign chip', async ({
