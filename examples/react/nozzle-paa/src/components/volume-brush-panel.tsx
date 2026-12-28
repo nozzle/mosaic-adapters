@@ -152,11 +152,18 @@ export function VolumeBrushPanel(props: { enabled: boolean }) {
   // synchronous render, which re-runs the surviving interactor's `init` and
   // repaints the overlay. Render, not `update()`, whose no-arg path defers
   // behind in-flight mark queries (observed multi-second stale sizes).
+  //
+  // The factory already builds at `sizeRef`, so an unchanged size (the mount
+  // run) needs no work.
   useEffect(() => {
     const next = expanded ? EXPANDED_SIZE : COMPACT_SIZE;
+    if (sizeRef.current === next) {
+      return;
+    }
     sizeRef.current = next;
-    const plot = (plotElementRef.current as { value?: PlotInstance } | null)?.value;
-    if (plot === undefined) {
+    const element = plotElementRef.current;
+    const plot = (element as { value?: PlotInstance } | null)?.value;
+    if (element === null || plot === undefined) {
       return;
     }
     plot.setAttribute('width', next.width);
@@ -164,6 +171,12 @@ export function VolumeBrushPanel(props: { enabled: boolean }) {
     plot.setAttribute('marginLeft', next.marginLeft);
     plot.setAttribute('marginBottom', next.marginBottom);
     plot.setAttribute('yTicks', next.yTicks);
+    // Nothing drawn yet: the first query may still be pending, and rendering a
+    // mark without data throws. vgplot's own first render picks up the
+    // attributes set above.
+    if (element.childElementCount === 0) {
+      return;
+    }
     void plot.render();
   }, [expanded]);
 
