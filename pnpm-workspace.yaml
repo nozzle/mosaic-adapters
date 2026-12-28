@@ -18,14 +18,14 @@ catalog:
   '@uwdata/vgplot': ^0.36.0
   '@vitejs/plugin-react': ^6.3.1
   jsdom: ^31.3.0
-  oxfmt: ^0.83.0
-  oxlint: ^1.98.0
+  oxfmt: ^0.84.0
+  oxlint: ^1.99.0
   oxlint-tsgolint: ^7.1.2000
   publint: ^0.3.25
   rimraf: ^6.1.6
   tsdown: ^0.23.11
   typescript: ^7.1.2
-  vite: ^8.4.4
+  vite: ^8.4.5
   vitest: ^5.1.2
 
 cleanupUnusedCatalogs: true
