@@ -62,7 +62,7 @@ interface PendingCall<TInputs extends object> extends RequestOrigin<TInputs> {
   /** The table update the call belongs to; `null` for the client's own query. */
   update: TableUpdate<TInputs> | null;
   /** Whether that update had a table to read when the call was made. */
-  tableBuilt: boolean;
+  canRead: boolean;
 }
 
 /** A main-query request the coordinator has issued and not answered yet. */
@@ -83,6 +83,8 @@ interface TableUpdate<TInputs extends object> {
   announced: boolean;
   /** A query on the table is in flight. */
   reading: boolean;
+  /** The table whose query failed; only another announcement can lead to reading it again. */
+  failedTable: unknown;
 }
 
 /**
@@ -302,6 +304,7 @@ export abstract class BaseDataClient<
           // client's own query, so the store keeps waiting. If a newer
           // request has replaced the update, that one is awaited instead.
           request.update.reading = false;
+          request.update.failedTable = tableOf(request.update.entry);
           return;
         }
         if (!this.#settle(request)) {
@@ -915,7 +918,7 @@ export abstract class BaseDataClient<
     this.#pendingCall = {
       ...origin,
       update,
-      tableBuilt: update !== null && hasTable(update.entry),
+      canRead: update !== null && this.#canReadTable(update),
       delivery: this.#latestDelivery(),
       connection: this.#connection(),
     };
@@ -938,7 +941,7 @@ export abstract class BaseDataClient<
       return;
     }
     this.#pendingCall = null;
-    const { id, sql, inputs, update, tableBuilt, connection } = call;
+    const { id, sql, inputs, update, canRead, connection } = call;
     if (connection !== this.#connection()) {
       // The client has been disconnected since; nothing will answer the call.
       this.#tableUpdate = null;
@@ -948,6 +951,7 @@ export abstract class BaseDataClient<
       // The coordinator announced a table update.
       if (update !== null) {
         update.announced = true;
+        update.failedTable = null;
         return;
       }
       // Someone else built the client's query just before the announcement.
@@ -957,12 +961,13 @@ export abstract class BaseDataClient<
         entry: this.#preaggregationEntry(),
         announced: true,
         reading: false,
+        failedTable: null,
       };
       return;
     }
     // A request without a table to read comes from outside the client
     // (`Coordinator.updateClient`), and replaces the update.
-    const table = update?.announced && tableBuilt ? update : null;
+    const table = update?.announced && canRead ? update : null;
     if (table === null) {
       this.#tableUpdate = null;
     } else {
@@ -991,12 +996,26 @@ export abstract class BaseDataClient<
       entry: this.#preaggregationEntry(),
       announced: false,
       reading: false,
+      failedTable: null,
     };
     if (this.#isOutdatedTable()) {
       // The coalesced query stays the one the store waits on.
       this.#nextRequestId();
     }
     return update;
+  }
+
+  /**
+   * Whether the coordinator can be querying the table of `update`: it has been
+   * built, and rebuilt if a query on it failed. `Coordinator.requestQuery`
+   * drops the client's entry, so a query issued that way never reads a table.
+   */
+  #canReadTable(update: TableUpdate<TInputs>): boolean {
+    const table = tableOf(update.entry);
+    if (table === null || table === update.failedTable) {
+      return false;
+    }
+    return this.#preaggregationEntry() !== undefined;
   }
 
   /** Whether the client's table predates its latest inputs or Params. */
@@ -1029,15 +1048,17 @@ export abstract class BaseDataClient<
    * The coordinator's latest delivery to this client. Upstream keeps it in a
    * private field, read here (never written) because the client hooks do not
    * say whether a `queryPending` call has a request behind it. Re-check both
-   * private reads when bumping the Mosaic peer range.
+   * private reads when bumping the Mosaic peer range. Without the field, no
+   * request is tracked: answers still show, in the order they arrive, but older
+   * ones are not dropped.
    */
   #latestDelivery(): Promise<unknown> | undefined {
-    return this.#client.coordinator?.['lastUpdate'].get(this.#client);
+    return this.#client.coordinator?.['lastUpdate']?.get(this.#client);
   }
 
   /** Identifies the client's current coordinator connection (upstream-private). */
   #connection(): unknown {
-    return this.#client.coordinator?.['connections'].get(this.#client);
+    return this.#client.coordinator?.['connections']?.get(this.#client);
   }
 
   /**
@@ -1181,9 +1202,9 @@ export abstract class BaseDataClient<
   }
 }
 
-/** Whether a pre-aggregation entry of the coordinator has a built table. */
-function hasTable(entry: unknown): boolean {
-  return entry instanceof Object && 'table' in entry && entry.table !== null;
+/** The table a pre-aggregation entry of the coordinator holds; `null` before it is built. */
+function tableOf(entry: unknown): unknown {
+  return entry instanceof Object && 'table' in entry ? entry.table : null;
 }
 
 /**

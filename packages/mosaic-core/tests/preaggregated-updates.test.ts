@@ -475,6 +475,34 @@ describe('falling back from a table', () => {
     client.destroy();
   });
 
+  test('a change made as a query on the table fails may read the same table, and fail quietly too', async () => {
+    const { coordinator, filterBy, client, builds, queries, log } = await createHeldClient();
+    coordinator.maxPendingUpdates = 3;
+    filterBy.update(sport('swim'));
+    builds[0]!.resolve();
+    await settle(0);
+
+    // The change lands after the failure and before the fallback query.
+    const { mosaicClient } = client;
+    const queryError = mosaicClient.queryError.bind(mosaicClient);
+    mosaicClient.queryError = (error) => {
+      mosaicClient.queryError = queryError;
+      queryError(error);
+      filterBy.update(sport('run'));
+      return mosaicClient;
+    };
+    queries[1]!.reject(new Error('boom'));
+    await settle(0);
+    expect(queries[2]!.sql).toContain('preagg_1');
+    queries[2]!.reject(new Error('boom'));
+    await settle(0);
+    queries[3]!.resolve(2);
+    await settle(0);
+    expect(client.store.state).toMatchObject({ status: 'success', values: { n: 2 }, error: null });
+    expect(log.some((entry) => entry.status === 'error')).toBe(false);
+    client.destroy();
+  });
+
   test("the client's own query failing too is an error", async () => {
     const { filterBy, client, builds, queries } = await createHeldClient();
 
@@ -658,6 +686,27 @@ describe('falling back from a table', () => {
     client.destroy();
   });
 
+  test.each(['updateClient', 'requestQuery'])(
+    'a custom query through %s that fails during the rebuild is an error',
+    async (method) => {
+      const { coordinator, client, builds, queries } = await createRebuilding();
+
+      const custom = Query.from('nope').select({ n: count() });
+      if (method === 'updateClient') {
+        void coordinator.updateClient(client.mosaicClient, custom);
+      } else {
+        void client.mosaicClient.requestQuery(custom);
+      }
+      await settle(0);
+      queries[2]!.reject(new Error('boom'));
+      builds[1]!.resolve();
+      await settle(0);
+      expect(queries).toHaveLength(3);
+      expect(client.store.state.status).toBe('error');
+      client.destroy();
+    },
+  );
+
   test('a Param change during the rebuild settles with the new value', async () => {
     const { $min, client, builds, queries } = await createRebuilding();
 
@@ -712,21 +761,29 @@ describe('requests made through Mosaic itself', () => {
     client.destroy();
   });
 
-  test('a custom query that fails while a table builds is an error', async () => {
-    const { coordinator, filterBy, client, builds, queries } = await createHeldClient();
+  test.each(['updateClient', 'requestQuery'])(
+    'a custom query through %s that fails while a table builds is an error',
+    async (method) => {
+      const { coordinator, filterBy, client, builds, queries } = await createHeldClient();
 
-    filterBy.update(sport('swim'));
-    await settle(0);
-    void coordinator.updateClient(client.mosaicClient, 'SELECT nope');
-    await settle(0);
-    queries[1]!.reject(new Error('boom'));
-    builds[0]!.resolve();
-    await settle(0);
-    // The query replaced the update, so nothing else follows.
-    expect(queries).toHaveLength(2);
-    expect(client.store.state.status).toBe('error');
-    client.destroy();
-  });
+      filterBy.update(sport('swim'));
+      await settle(0);
+      const custom = Query.from('nope').select({ n: count() });
+      if (method === 'updateClient') {
+        void coordinator.updateClient(client.mosaicClient, custom);
+      } else {
+        void client.mosaicClient.requestQuery(custom);
+      }
+      await settle(0);
+      queries[1]!.reject(new Error('boom'));
+      builds[0]!.resolve();
+      await settle(0);
+      // The query replaced the update, so nothing else follows.
+      expect(queries).toHaveLength(2);
+      expect(client.store.state.status).toBe('error');
+      client.destroy();
+    },
+  );
 
   test('a custom query that fails is an error', async () => {
     const { coordinator, client, queries } = await createHeldClient();
