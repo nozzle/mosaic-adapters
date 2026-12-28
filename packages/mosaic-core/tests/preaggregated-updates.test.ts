@@ -532,6 +532,29 @@ describe('falling back from a table', () => {
     client.destroy();
   });
 
+  test('a change from another source during the build may fail quietly on its own table', async () => {
+    const { coordinator, filterBy, client, builds, queries, log } = await createHeldClient();
+    coordinator.maxPendingUpdates = 3;
+    filterBy.update(sport('swim'));
+    await settle(0);
+    filterBy.update(name('Ada'));
+    await settle(0);
+    expect(builds).toHaveLength(2);
+    builds[0]!.resolve();
+    builds[1]!.resolve();
+    await settle(0);
+    // Only the newer update goes on to read its table.
+    expect(queries).toHaveLength(2);
+    expect(queries[1]!.sql).toContain('preagg_2');
+    queries[1]!.reject(new Error('boom'));
+    await settle(0);
+    queries[2]!.resolve(1);
+    await settle(0);
+    expect(client.store.state).toMatchObject({ status: 'success', values: { n: 1 } });
+    expect(log.some((entry) => entry.status === 'error')).toBe(false);
+    client.destroy();
+  });
+
   test("the client's own query failing too is an error", async () => {
     const { filterBy, client, builds, queries } = await createHeldClient();
 
@@ -880,6 +903,28 @@ describe('requests made through Mosaic itself', () => {
     void coordinator.updateClient(client.mosaicClient, 'SELECT nope');
     await settle(0);
     expect(queries).toHaveLength(3);
+    queries[2]!.reject(new Error('boom'));
+    await settle(0);
+    expect(client.store.state.status).toBe('error');
+    client.destroy();
+  });
+
+  test('a custom query on a base table that shares its name with the pre-aggregated one is an error if it fails', async () => {
+    const { coordinator, filterBy, client, builds, queries } = await createHeldClient();
+    // The connector names tables, so it may reuse a base table's name in its
+    // own schema: here `mosaic.preagg_1`.
+    filterBy.update(sport('swim'));
+    builds[0]!.resolve();
+    await settle(0);
+    queries[1]!.resolve(4);
+    await settle(0);
+
+    filterBy.update(sport('run'));
+    void coordinator.updateClient(
+      client.mosaicClient,
+      Query.from('preagg_1').select({ n: count() }),
+    );
+    await settle(0);
     queries[2]!.reject(new Error('boom'));
     await settle(0);
     expect(client.store.state.status).toBe('error');
