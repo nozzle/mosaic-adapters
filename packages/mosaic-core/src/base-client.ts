@@ -916,9 +916,18 @@ export abstract class BaseDataClient<
     const entry = this.#tableEntry();
 
     if (built === null && update !== null && isTableRead(update, entry)) {
+      if (this.#inflight.at(-1)?.update === update) {
+        // The call taken for a retry below started an update; this is its read.
+        this.#inflight.pop();
+      }
+      this.#inflight.push({ id: update.id, sql: null, inputs: update.inputs, update });
+      if (!update.resuming && entry?.result) {
+        // A retry on a rebuilt table looks the same as a new update on it. The
+        // coordinator resumes only the latter, so that settles which it was.
+        void this.#markResuming(update, entry.result);
+      }
       update.resuming = false;
       update.failedTable = null;
-      this.#inflight.push({ id: update.id, sql: null, inputs: update.inputs, update });
       return;
     }
     if (entry !== null && entry.result !== null && entry !== built?.entry) {

@@ -391,6 +391,36 @@ describe('waiting for a table to build', () => {
     client.destroy();
   });
 
+  test('activating another source as a cached table is read keeps a newer Param value current', async () => {
+    const { filterBy, $min, client, builds, queries, log } = await createHeldClient();
+    filterBy.update(sport('swim'));
+    builds[0]!.resolve();
+    await settle(0);
+    queries[1]!.resolve(4);
+    await settle(0);
+
+    filterBy.update(sport('run'));
+    await Promise.resolve();
+    filterBy.activate(name('Ada'));
+    $min.update(70);
+    await settle(0);
+    // The table answers for the old Param value, or fails; neither shows.
+    queries[2]!.reject(new Error('boom'));
+    await settle(0);
+    expect(client.store.state).toMatchObject({ status: 'pending', values: { n: 4 }, error: null });
+
+    for (const query of queries) {
+      if (!query.settled) {
+        query.resolve(0);
+      }
+    }
+    await settle(0);
+    expect(client.store.state).toMatchObject({ status: 'success', values: { n: 0 } });
+    expect(client.store.state.settled?.query).toContain('weight >= 70');
+    expect(log.some((entry) => entry.status === 'error')).toBe(false);
+    client.destroy();
+  });
+
   test('destroying the client during the build leaves its store alone', async () => {
     const { filterBy, client, builds, queries, log } = await createHeldClient();
 
@@ -545,6 +575,42 @@ describe('falling back from a table', () => {
       await settle(0);
       expect(queries.at(-1)!.sql).toContain('Ada');
       expect(client.store.state).toMatchObject({ status: 'success', values: { n: 1 } });
+      client.destroy();
+    },
+  );
+
+  test.each([0, 1, 2, 3, 4, 5, 6])(
+    'a change %i microtasks after the rebuild settles on the new value (maxPendingUpdates: 3)',
+    async (microtasks) => {
+      const { coordinator, filterBy, client, builds, queries } = await createRebuilding();
+      coordinator.maxPendingUpdates = 3;
+      const entry = coordinator.preaggregator.entries.get(client.mosaicClient);
+      const rebuild = entry && 'result' in entry ? entry.result : null;
+
+      builds[1]!.resolve();
+      await rebuild;
+      for (let step = 0; step < microtasks; step += 1) {
+        await Promise.resolve();
+      }
+      filterBy.update(sport('run'));
+      for (let round = 0; round < 3; round += 1) {
+        await settle(0);
+        for (const query of queries) {
+          if (!query.settled) {
+            query.resolve(query.sql.includes('run') ? 2 : 4);
+          }
+        }
+      }
+      await settle(0);
+      expect(queries.at(-1)!.sql).toContain('run');
+      expect(client.store.state).toMatchObject({ status: 'success', values: { n: 2 } });
+
+      // Nothing is left over to swallow the next answer.
+      filterBy.update(sport('swim'));
+      await settle(0);
+      queries.at(-1)!.resolve(4);
+      await settle(0);
+      expect(client.store.state).toMatchObject({ status: 'success', values: { n: 4 } });
       client.destroy();
     },
   );
