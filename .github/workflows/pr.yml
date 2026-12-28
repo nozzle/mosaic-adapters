@@ -16,6 +16,11 @@ permissions:
 jobs:
   test:
     name: Test
+    # The release PR only bumps versions and changelogs, and release.yml checks
+    # main before and after it. Skip at the job level: a skipped job satisfies the
+    # required check, while a path or branch filter would leave it pending. The
+    # repo comparison stops forks from skipping CI by branch name.
+    if: github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'changeset-release/')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

@@ -39,6 +39,7 @@ Package releases are managed with [Changesets](https://changesets.dev) v3 and Gi
 - On every push to `main`, the release workflow (`.github/workflows/release.yml`) runs the CI checks and then does one of two things:
   - **Version:** while unreleased changesets exist, it opens or updates the `ci: version packages` PR.
   - **Publish:** once that PR is merged, it publishes the package tarballs packed from the CI job's build to npm, then pushes git tags and creates GitHub releases. Only this job gets `id-token: write`, and it does not build anything.
+- The release workflow also runs the e2e tests for all example apps on `main`, and publishing waits for them to pass. The `ci: version packages` PR skips the regular PR checks because it only changes versions and changelogs.
 - Publishing uses npm trusted publishing (GitHub Actions OIDC) through pnpm's native `publish`, so no npm token is needed. The `packageManager` pnpm version must stay on `11.1.3` or newer.
 - npm trusted publishers should reference `.github/workflows/release.yml` with no GitHub environment.
 
