@@ -63,12 +63,16 @@ interface PendingCall<TInputs extends object> extends RequestOrigin<TInputs> {
   update: TableUpdate<TInputs> | null;
   /** The client's pre-aggregation entry when the call was made. */
   entry: unknown;
+  /** SQL reference to the update's table when the call was made, if it was built. */
+  table: string | null;
 }
 
 /** A main-query request the coordinator has issued and not answered yet. */
 interface InflightRequest<TInputs extends object> extends RequestOrigin<TInputs> {
   /** The table update that issued it; `null` for any other query. */
   update: TableUpdate<TInputs> | null;
+  /** SQL reference to the table it reads; the coordinator may replace the table meanwhile. */
+  table: string | null;
   /** The coordinator connection it was issued on. */
   connection: unknown;
 }
@@ -297,7 +301,8 @@ export abstract class BaseDataClient<
         }
         const request = this.#takeAnswered();
         const update = request?.update ?? null;
-        if (update !== null && this.#readsTable(error.sql, update.entry)) {
+        const table = request?.table ?? null;
+        if (update !== null && table !== null && error.sql.includes(table)) {
           // Upstream answers a failed query on a pre-aggregated table by
           // retrying it (after rebuilding a dropped table) or by issuing the
           // client's own query, so the store keeps waiting. If a newer
@@ -921,6 +926,7 @@ export abstract class BaseDataClient<
       ...origin,
       update,
       entry: this.#preaggregationEntry(),
+      table: update === null ? null : this.#tableReference(update.entry),
       delivery: this.#latestDelivery(),
       connection: this.#connection(),
     };
@@ -943,7 +949,7 @@ export abstract class BaseDataClient<
       return;
     }
     this.#pendingCall = null;
-    const { id, sql, inputs, update, entry, connection } = call;
+    const { id, sql, inputs, update, entry, table, connection } = call;
     if (connection !== this.#connection()) {
       // The client has been disconnected since; nothing will answer the call.
       this.#tableUpdate = null;
@@ -967,14 +973,14 @@ export abstract class BaseDataClient<
       };
       return;
     }
-    const table = update?.announced ? update : null;
-    if (table === null) {
+    const reader = update?.announced ? update : null;
+    if (reader === null) {
       // The client's own query, or one from outside it (`Coordinator.updateClient`).
       this.#tableUpdate = null;
     } else {
-      table.reading = true;
+      reader.reading = true;
     }
-    this.#inflight.push({ id, sql, inputs, update: table, connection });
+    this.#inflight.push({ id, sql, inputs, update: reader, table, connection });
   }
 
   /**
@@ -1006,18 +1012,19 @@ export abstract class BaseDataClient<
   }
 
   /**
-   * Whether `sql` reads the table of a pre-aggregation entry. The table is
-   * looked for by its full reference, as the coordinator renders it.
+   * The full reference to the table of a pre-aggregation entry, as the
+   * coordinator renders it in SQL; `null` before the table is built. A failed
+   * request read the table exactly when its SQL has this reference in it.
    */
-  #readsTable(sql: string, entry: unknown): boolean {
+  #tableReference(entry: unknown): string | null {
     if (!(entry instanceof Object) || !('table' in entry)) {
-      return false;
+      return null;
     }
     const { table } = entry;
     if (!(table instanceof TableRefNode)) {
-      return false;
+      return null;
     }
-    return sql.includes(table.toString(this.#client.coordinator?.manager.sqlCodegen()));
+    return table.toString(this.#client.coordinator?.manager.sqlCodegen());
   }
 
   /** Whether the client's table predates its latest inputs or Params. */

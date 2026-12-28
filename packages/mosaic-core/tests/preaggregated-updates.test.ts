@@ -555,6 +555,55 @@ describe('falling back from a table', () => {
     client.destroy();
   });
 
+  test('a table replaced while a query on it is in flight does not turn its failure into an error', async () => {
+    const { coordinator, filterBy, client, builds, queries, log } = await createHeldClient();
+    // Shares the client's table, but reads it with different SQL.
+    const sibling = createValuesClient<{ total: number }>({
+      coordinator,
+      filterBy,
+      query: ({ where }) =>
+        Query.from('t')
+          .select({ total: count() })
+          .where(where, sql`weight >= 0`),
+    });
+    await settle(0);
+    queries[1]!.resolve(6);
+    filterBy.update(sport('swim'));
+    await settle(0);
+    expect(builds).toHaveLength(1);
+    builds[0]!.resolve();
+    await settle(0);
+    const [read, siblingRead] = queries.slice(2);
+    expect(read!.sql).toContain('AS "n"');
+    expect(siblingRead!.sql).toContain('AS "total"');
+
+    const gone = () =>
+      new ConnectorError('table not found', {
+        code: ConnectorErrorCode.TableNotFound,
+        reference: ['mosaic', 'preagg_1'],
+      });
+    siblingRead!.reject(gone());
+    await settle(0);
+    expect(builds).toHaveLength(2);
+    // An activation makes the coordinator move the client to the new table.
+    filterBy.activate(sport('swim'));
+    builds[1]!.resolve();
+    await settle(0);
+    read!.reject(gone());
+    await settle(0);
+    for (const query of queries) {
+      if (!query.settled) {
+        expect(query.sql).toContain('preagg_2');
+        query.resolve(4);
+      }
+    }
+    await settle(0);
+    expect(client.store.state).toMatchObject({ status: 'success', values: { n: 4 } });
+    expect(log.some((entry) => entry.status === 'error')).toBe(false);
+    sibling.destroy();
+    client.destroy();
+  });
+
   test("the client's own query failing too is an error", async () => {
     const { filterBy, client, builds, queries } = await createHeldClient();
 
