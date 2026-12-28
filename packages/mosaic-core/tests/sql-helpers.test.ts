@@ -1,11 +1,10 @@
 /**
- * The mosaic-sql gap helpers (`withRecursive`, `selectStarExclude`,
- * `sqlFromParts`, `tableRef`, `andOrTrue`) depend on mosaic-sql internals, so
- * every test pins the exact SQL a helper renders. A mosaic-sql upgrade that
- * changes those internals fails here. The "upstream gaps" block pins the
+ * The mosaic-sql gap helpers (`selectStarExclude`, `sqlFromParts`,
+ * `andOrTrue`) depend on mosaic-sql behaviour that is not all public API, so
+ * the tests pin the exact SQL a helper renders. A mosaic-sql upgrade that
+ * changes that behaviour fails here. The "upstream gaps" block pins the
  * mosaic-sql behaviour each helper exists for; a failure there is the cue to
- * remove or alias the helper. `tableRef` and `withRecursive` have no gap left:
- * mosaic-sql 0.36 exports its own `tableRef` and `recursive_cte`.
+ * remove the helper.
  */
 import { createAthletesDb } from '@nozzleio/test-support/duckdb';
 import type { TestDb } from '@nozzleio/test-support/duckdb';
@@ -15,8 +14,6 @@ import {
   FragmentNode,
   Query,
   StarNode,
-  TableRefNode,
-  WithClauseNode,
   and,
   asc,
   column,
@@ -33,15 +30,7 @@ import {
 import type { ExprNode, FilterExpr, SelectQuery } from '@uwdata/mosaic-sql';
 import { beforeEach, describe, expect, expectTypeOf, test } from 'vitest';
 
-import {
-  andOrTrue,
-  isSameQuerySource,
-  selectStarExclude,
-  sqlFromParts,
-  tableRef,
-  toResultRows,
-  withRecursive,
-} from '../src/index';
+import { andOrTrue, selectStarExclude, sqlFromParts, toResultRows } from '../src/index';
 import type { SqlTemplateValue } from '../src/index';
 
 let db: TestDb;
@@ -67,171 +56,6 @@ class QueryClient extends MosaicClient {
 async function rows(query: Query | string): Promise<Array<Record<string, unknown>>> {
   return toResultRows(await db.coordinator.query(query, { cache: false }));
 }
-
-/** `SELECT 1 AS n UNION ALL SELECT n + 1 FROM t WHERE n < 3`: counts 1..3. */
-function countToThree(name = 't'): Query {
-  return Query.unionAll(
-    Query.select({ n: literal(1) }),
-    Query.from(name)
-      .select({ n: sql`n + 1` })
-      .where(sql`n < 3`),
-  );
-}
-
-describe('withRecursive', () => {
-  test('renders WITH RECURSIVE and runs on DuckDB', async () => {
-    const query = withRecursive(Query.from('t').select('n'), 't', countToThree());
-
-    expect(String(query)).toBe(
-      'WITH RECURSIVE "t" AS (SELECT 1 AS "n" UNION ALL SELECT n + 1 AS "n" FROM "t" WHERE n < 3) ' +
-        'SELECT "n" FROM "t"',
-    );
-    expect(await rows(query.orderby(asc('n')))).toEqual([{ n: 1 }, { n: 2 }, { n: 3 }]);
-  });
-
-  test('returns the same query, typed as the input query', () => {
-    const query = Query.from('t').select('n');
-    const result = withRecursive(query, 't', countToThree());
-
-    expect(result).toBe(query);
-    expectTypeOf(result).toEqualTypeOf<SelectQuery>();
-  });
-
-  test('keeps earlier CTEs first and puts RECURSIVE on the clause once', async () => {
-    const query = Query.from('t')
-      .select('n')
-      .with(cte('base', Query.select({ n: literal(1) })));
-    const step = Query.from('t')
-      .select({ n: sql`n + 1` })
-      .where(sql`n < 3`);
-    withRecursive(query, 't', Query.unionAll(Query.from('base').select('n'), step));
-    withRecursive(query, 'u', Query.from('t').select('n'));
-    query.with(cte('v', Query.from('u').select('n')));
-
-    expect(String(query)).toBe(
-      'WITH RECURSIVE "base" AS (SELECT 1 AS "n"), ' +
-        '"t" AS (SELECT "n" FROM "base" UNION ALL SELECT n + 1 AS "n" FROM "t" WHERE n < 3), ' +
-        '"u" AS (SELECT "n" FROM "t"), ' +
-        '"v" AS (SELECT "n" FROM "u") ' +
-        'SELECT "n" FROM "t"',
-    );
-    // DuckDB does not allow forward CTE references, so order matters.
-    expect(await rows(query.orderby(asc('n')))).toEqual([{ n: 1 }, { n: 2 }, { n: 3 }]);
-  });
-
-  test('passes materialization and column aliases through', async () => {
-    const body = Query.unionAll(
-      Query.select({ x: literal(1) }),
-      Query.from('t')
-        .select({ x: sql`n + 1` })
-        .where(sql`n < 2`),
-    );
-    const query = withRecursive(Query.from('t').select('n'), 't', body, {
-      materialized: true,
-      columnNames: ['n'],
-    });
-
-    expect(String(query)).toBe(
-      'WITH RECURSIVE "t"("n") AS MATERIALIZED ' +
-        '(SELECT 1 AS "x" UNION ALL SELECT n + 1 AS "x" FROM "t" WHERE n < 2) ' +
-        'SELECT "n" FROM "t"',
-    );
-    expect(await rows(query.orderby(asc('n')))).toEqual([{ n: 1 }, { n: 2 }]);
-
-    const notMaterialized = withRecursive(Query.from('t').select('n'), 't', countToThree(), {
-      materialized: false,
-    });
-    expect(String(notMaterialized)).toContain('WITH RECURSIVE "t" AS NOT MATERIALIZED (');
-  });
-
-  test('keeps name and query on each WITH entry for pre-aggregation lineage', () => {
-    const body = countToThree();
-    const query = withRecursive(Query.from('t').select('n'), 't', body);
-    const [entry] = query._with;
-
-    // Mosaic's lineage reads `{ name, query }` from every `_with` entry, and
-    // `Query.with()` only keeps entries that are `WithClauseNode` instances.
-    expect(entry).toBeInstanceOf(WithClauseNode);
-    expect(entry?.name).toBe('t');
-    expect(entry?.query).toBe(body);
-
-    const rebuilt = Query.from('t').select('n').with(query._with);
-    expect(String(rebuilt)).toBe(String(query));
-  });
-
-  test('deepClone copies the CTE body, so mutating the clone leaves the original alone', () => {
-    const query = withRecursive(
-      Query.from('t').select('n'),
-      't',
-      Query.from('athletes').select('id'),
-    );
-    const before = String(query);
-
-    const clone = deepClone(query);
-    const clonedBody = clone._with[0]?.query as SelectQuery;
-    clonedBody.select('name');
-
-    expect(clone._with[0]?.query).not.toBe(query._with[0]?.query);
-    expect(String(clone)).toContain('SELECT "id", "name" FROM "athletes"');
-    expect(String(query)).toBe(before);
-  });
-
-  test('pre-aggregates through a non-self-referencing CTE and backs off for a self-referencing one', async () => {
-    const selection = Selection.crossfilter();
-    const clause = clausePoint('sport', 'swim', { source: {} });
-
-    // The CTE body reads one base table, so lineage resolves "src" to "athletes".
-    const overCte = new QueryClient(selection, (filter) =>
-      withRecursive(
-        Query.from('src').select({ weight: 'weight', n: count() }).groupby('weight'),
-        'src',
-        Query.from('athletes').select('*'),
-      ).where(filter),
-    );
-    const info = db.coordinator.preaggregator.request(overCte, selection, clause);
-    if (info === null || !('create' in info)) {
-      throw new Error(`expected pre-aggregation info, received ${String(info)}`);
-    }
-    expect(String(info.create)).toMatch(/^WITH RECURSIVE "src" AS \(SELECT \* FROM "athletes"\) /);
-    // The connector names the table, so it is known once the build is done.
-    await info.result;
-    expect(String(info.query(clause))).toMatch(/FROM "memory"."mosaic"."preagg_[0-9a-f]+"/);
-
-    const optimized = await rows(Query.from(info.query(clause)).select('*').orderby(asc('weight')));
-    const direct = await rows(
-      Query.from(overCte.query(clause.predicate ?? []))
-        .select('*')
-        .orderby(asc('weight')),
-    );
-    expect(optimized).toEqual(direct);
-    expect(direct).toEqual([
-      { weight: 60, n: 1 },
-      { weight: 70, n: 1 },
-      { weight: 80, n: 1 },
-      { weight: 90, n: 1 },
-    ]);
-
-    // A self-referencing body has no single base table: standard query path.
-    const recursive = new QueryClient(selection, (filter) =>
-      withRecursive(
-        Query.from('t').select({ n: 'n', c: count() }).groupby('n'),
-        't',
-        countToThree(),
-      ).where(filter),
-    );
-    expect(db.coordinator.preaggregator.request(recursive, selection, clause)).toBeNull();
-  });
-
-  test('rejects invalid input', () => {
-    const query = Query.from('t').select('n');
-    expect(() => withRecursive(query, '', countToThree())).toThrow(TypeError);
-    expect(() => withRecursive(query, 't', sql`SELECT 1` as unknown as Query)).toThrow(TypeError);
-    expect(() => withRecursive('SELECT 1' as unknown as SelectQuery, 't', countToThree())).toThrow(
-      TypeError,
-    );
-    expect(query._with).toEqual([]);
-  });
-});
 
 describe('selectStarExclude', () => {
   test('renders * EXCLUDE (…) with quoted names and runs on DuckDB', async () => {
@@ -469,39 +293,6 @@ describe('sqlFromParts', () => {
   });
 });
 
-describe('tableRef', () => {
-  test('builds a qualified TableRefNode', () => {
-    const ref = tableRef('main', 'events');
-
-    expect(ref).toBeInstanceOf(TableRefNode);
-    expect(ref.table).toEqual(['main', 'events']);
-    expect(String(ref)).toBe('"main"."events"');
-    expect(String(Query.from(ref).select('*'))).toBe('SELECT * FROM "main"."events"');
-    expect(isSameQuerySource(ref, new TableRefNode(['main', 'events']))).toBe(true);
-  });
-
-  test('flattens arrays like the upstream helper', () => {
-    expect(String(tableRef(['db', 'main'], 'events'))).toBe('"db"."main"."events"');
-    expect(String(tableRef(['main', 'events']))).toBe('"main"."events"');
-  });
-
-  test('keeps a dotted name as one identifier', () => {
-    expect(String(tableRef('main.events'))).toBe('"main.events"');
-  });
-
-  test('works as a query source against DuckDB', async () => {
-    expect(await rows(Query.from(tableRef('main', 'athletes')).select({ n: count() }))).toEqual([
-      { n: 6 },
-    ]);
-  });
-
-  test('rejects no names or an empty name', () => {
-    expect(() => tableRef()).toThrow(TypeError);
-    expect(() => tableRef([])).toThrow(TypeError);
-    expect(() => tableRef('main', '')).toThrow(TypeError);
-  });
-});
-
 describe('andOrTrue', () => {
   test('renders TRUE for no clauses', () => {
     expect(String(andOrTrue())).toBe('TRUE');
@@ -530,11 +321,17 @@ describe('andOrTrue', () => {
 
 /**
  * The gaps the helpers cover. When one of these fails after a mosaic-sql
- * upgrade, mosaic-sql ships the equivalent: remove or alias the helper.
+ * upgrade, mosaic-sql ships the equivalent: remove the helper.
  */
 describe('upstream gaps', () => {
   test('mosaic-sql renders an empty and() as an empty string', () => {
     expect(String(and())).toBe('');
+  });
+
+  test('the sql tag is not typed for string parts built at runtime', () => {
+    const parts = ['TRUE'];
+    // @ts-expect-error a plain string array is not a TemplateStringsArray
+    expect(String(sql(parts))).toBe('TRUE');
   });
 
   // `selectStarExclude` passes an excluded `*` as a custom node for this.

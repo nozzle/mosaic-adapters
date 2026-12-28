@@ -8,33 +8,14 @@
  * SQL each one renders, so a mosaic-sql upgrade that changes the internals
  * fails loudly there instead of in an app.
  *
- * TEMPORARY: each helper is removed, or becomes an alias, once mosaic-sql
- * ships the equivalent. mosaic-sql 0.36 does so for `tableRef` and
- * `withRecursive` (its `recursive_cte`). `selectStarExclude` builds its clause with
- * mosaic-sql's `star()` and only adds append-without-de-duplication (and
- * quoting for a column named `*`) on top.
+ * TEMPORARY: each helper is removed once mosaic-sql ships the equivalent.
+ * `selectStarExclude` builds its clause with mosaic-sql's `star()` and only
+ * adds append-without-de-duplication (and quoting for a column named `*`) on
+ * top.
  * Keep these minimal; don't grow them into a SQL layer.
  */
-import {
-  ColumnNameRefNode,
-  SelectClauseNode,
-  TableRefNode,
-  WithClauseNode,
-  and,
-  deepClone,
-  isQuery,
-  literal,
-  sql,
-  star,
-} from '@uwdata/mosaic-sql';
-import type {
-  ExprNode,
-  ExprVarArgs,
-  FragmentNode,
-  Query,
-  SQLCodeGenerator,
-  SelectQuery,
-} from '@uwdata/mosaic-sql';
+import { ColumnNameRefNode, SelectClauseNode, and, literal, sql, star } from '@uwdata/mosaic-sql';
+import type { ExprNode, ExprVarArgs, FragmentNode, SelectQuery } from '@uwdata/mosaic-sql';
 
 /** A value interpolated by mosaic-sql's `sql` tag (and {@link sqlFromParts}). */
 export type SqlTemplateValue = Parameters<typeof sql>[1];
@@ -46,45 +27,6 @@ export type SqlTemplateValue = Parameters<typeof sql>[1];
 const CUSTOM_NODE_TYPE = 'CUSTOM';
 
 /**
- * The first entry of a WITH clause that renders `RECURSIVE "name" AS (…)`.
- *
- * mosaic-sql renders `RECURSIVE` only for a CTE made with its own
- * `recursive_cte` (0.36 and later), which this helper predates. DuckDB reads `WITH RECURSIVE` as a property of the whole
- * clause, so prefixing the first entry is enough.
- *
- * It is still a `WithClauseNode` with a real `name` and `query`, so Mosaic's
- * pre-aggregation lineage (which reads `name` / `query` from each `_with`
- * entry) still sees the CTE as a CTE, not as a base table. `Query.with()` also
- * keeps the instance, because it checks `instanceof WithClauseNode`.
- *
- * The node is `CUSTOM`-typed so the code generator calls its `toString`.
- * mosaic-sql's generic traversal (`walk`, `deepClone`) does not descend into
- * custom nodes, so `clone()` deep-clones the body itself. Otherwise Mosaic's
- * pre-aggregator would mutate the original body when it pushes columns down
- * into a cloned query.
- */
-class RecursiveWithClauseNode extends WithClauseNode {
-  override readonly type: string = CUSTOM_NODE_TYPE;
-
-  override clone(): this {
-    const copy = new RecursiveWithClauseNode(
-      this.name,
-      deepClone(this.query),
-      this.materialized,
-      this.columnNames.slice(),
-    );
-    // The constructor builds exactly this class; `this` is only wider when
-    // someone subclasses this private class, which nothing does.
-    return copy as this;
-  }
-
-  override toString(visitor?: SQLCodeGenerator): string {
-    const plain = new WithClauseNode(this.name, this.query, this.materialized, this.columnNames);
-    return `RECURSIVE ${plain.toString(visitor)}`;
-  }
-}
-
-/**
  * An EXCLUDE entry for a column literally named `*`.
  *
  * mosaic-sql renders every column reference named `*` as the bare wildcard,
@@ -92,10 +34,9 @@ class RecursiveWithClauseNode extends WithClauseNode {
  * `CUSTOM`-typed so the code generator calls its `toString`, which renders
  * the quoted identifier instead. It is still a `ColumnNameRefNode` named `*`,
  * so Mosaic's pre-aggregation lineage treats it like any other excluded
- * column. Unlike `RecursiveWithClauseNode` it needs no `clone()` override:
- * the node has no children, and the base `clone()` builds the same class,
- * whose constructor takes no arguments, so a clone keeps the `CUSTOM` type
- * and the quoted rendering.
+ * column. It needs no `clone()` override: the node has no children, and the
+ * base `clone()` builds the same class, whose constructor takes no arguments,
+ * so a clone keeps the `CUSTOM` type and the quoted rendering.
  */
 class QuotedStarColumnRefNode extends ColumnNameRefNode {
   override readonly type: string = CUSTOM_NODE_TYPE;
@@ -107,82 +48,6 @@ class QuotedStarColumnRefNode extends ColumnNameRefNode {
   override toString(): string {
     return '"*"';
   }
-}
-
-/** Options for {@link withRecursive}. */
-export interface WithRecursiveOptions {
-  /**
-   * The CTE materialization flag, as in mosaic-sql's `cte()`: `true` renders
-   * `AS MATERIALIZED`, `false` renders `AS NOT MATERIALIZED`, and `null` (the
-   * default) leaves the decision to the database.
-   */
-  materialized?: boolean | null;
-  /** Column name aliases for the CTE (`"name"("a", "b") AS (…)`). */
-  columnNames?: ReadonlyArray<string>;
-}
-
-/**
- * Adds a recursive common table expression to `query` and renders its WITH
- * clause as `WITH RECURSIVE`. Mutates and returns `query`, like mosaic-sql's
- * own `query.with()`.
- *
- * The CTE is appended after any existing CTEs, in order, because DuckDB does
- * not let a CTE reference one declared after it. The `RECURSIVE` keyword
- * applies to the whole clause, so it is rendered once, on the first entry;
- * the first existing CTE is re-wrapped to carry it, with the same name and
- * query.
- *
- * Every entry keeps its `name` and `query`, so Mosaic's pre-aggregation
- * lineage still resolves the CTE. A self-referencing body has no single base
- * table, so pre-aggregation backs off to the standard query path for it.
- *
- * TEMPORARY: mosaic-sql has its own `recursive_cte` since 0.36. Use one or the
- * other in a query, not both.
- *
- * @example
- * ```ts
- * const seed = Query.select({ n: literal(1) });
- * const step = Query.from('t').select({ n: sql`n + 1` }).where(sql`n < 3`);
- * const query = withRecursive(Query.from('t').select('n'), 't', Query.unionAll(seed, step));
- * // WITH RECURSIVE "t" AS (SELECT 1 AS "n" UNION ALL SELECT n + 1 AS "n" FROM "t" WHERE n < 3) SELECT "n" FROM "t"
- * ```
- */
-export function withRecursive<Q extends Query>(
-  query: Q,
-  name: string,
-  body: Query,
-  options: WithRecursiveOptions = {},
-): Q {
-  if (!isQuery(query)) {
-    throw new TypeError('[withRecursive] `query` must be a mosaic-sql Query.');
-  }
-  if (typeof name !== 'string' || name.length === 0) {
-    throw new TypeError('[withRecursive] `name` must be a non-empty string.');
-  }
-  if (!isQuery(body)) {
-    throw new TypeError(`[withRecursive] The body of CTE "${name}" must be a mosaic-sql Query.`);
-  }
-
-  const { materialized = null, columnNames = [] } = options;
-  const entries = [
-    ...query._with,
-    new WithClauseNode(name, body, materialized, columnNames.slice()),
-  ];
-  query._with = entries.map((entry, index) => {
-    if (index > 0) {
-      return entry;
-    }
-    if (entry instanceof RecursiveWithClauseNode) {
-      return entry;
-    }
-    return new RecursiveWithClauseNode(
-      entry.name,
-      entry.query,
-      entry.materialized,
-      entry.columnNames,
-    );
-  });
-  return query;
 }
 
 /**
@@ -246,8 +111,8 @@ export function selectStarExclude<Q extends SelectQuery>(
  * `"O'Reilly"` renders as invalid (or injectable) SQL.
  *
  * TEMPORARY: `sql` is typed to take a `TemplateStringsArray`, so a programmatic
- * call needs a cast. This wrapper is removed or aliased once mosaic-sql ships a
- * typed entry point for it.
+ * call needs a cast. This wrapper is removed once mosaic-sql ships a typed
+ * entry point for it.
  *
  * @example
  * ```ts
@@ -278,32 +143,6 @@ export function sqlFromParts(
 }
 
 /**
- * Builds a mosaic-sql table reference: `tableRef('main', 'events')` renders
- * `"main"."events"`. Like mosaic-sql's own `tableRef`, nested arrays are
- * flattened, so `tableRef(['main', 'events'])` is the same reference. A single
- * name is always one identifier: `tableRef('main.events')` renders
- * `"main.events"`.
- *
- * Unlike mosaic-sql's helper, which returns `undefined` for no names, this
- * throws on an empty list or an empty name, so the result is always a
- * `TableRefNode`.
- *
- * TEMPORARY: mosaic-sql exports its own `tableRef` since 0.36.
- */
-export function tableRef(...names: ReadonlyArray<string | ReadonlyArray<string>>): TableRefNode {
-  const parts = names.flat();
-  if (parts.length === 0) {
-    throw new TypeError('[tableRef] Expected at least one table name.');
-  }
-  for (const part of parts) {
-    if (typeof part !== 'string' || part.length === 0) {
-      throw new TypeError('[tableRef] Every table name part must be a non-empty string.');
-    }
-  }
-  return new TableRefNode(parts);
-}
-
-/**
  * mosaic-sql's `and()`, except that a conjunction with no clauses renders
  * `TRUE` instead of an empty string. Null and undefined clauses are dropped,
  * as `and()` drops them.
@@ -318,7 +157,7 @@ export function tableRef(...names: ReadonlyArray<string | ReadonlyArray<string>>
  * dropped.)
  *
  * TEMPORARY: covers mosaic-sql rendering an empty `and()` as `''`. It is
- * removed or aliased once mosaic-sql renders an empty conjunction as `TRUE`.
+ * removed once mosaic-sql renders an empty conjunction as `TRUE`.
  */
 export function andOrTrue(...clauses: Array<ExprVarArgs>): ExprNode {
   const conjunction = and(...clauses);

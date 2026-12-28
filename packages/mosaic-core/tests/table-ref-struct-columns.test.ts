@@ -3,7 +3,7 @@ import { runInNewContext } from 'node:vm';
 import { createTestDb, waitFor } from '@nozzleio/test-support/duckdb';
 import type { TestDb } from '@nozzleio/test-support/duckdb';
 import { Selection } from '@uwdata/mosaic-core';
-import { BetweenOpNode, InOpNode, Query, TableRefNode, count } from '@uwdata/mosaic-sql';
+import { BetweenOpNode, InOpNode, Query, TableRefNode, count, tableRef } from '@uwdata/mosaic-sql';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import {
@@ -89,6 +89,35 @@ describe('TableRefNode query sources', () => {
     expect(dottedSourceWarnings()).toHaveLength(0);
 
     rows.destroy();
+  });
+
+  test("mosaic-sql's tableRef is a query source, and its undefined for no names is rejected", async () => {
+    const source = tableRef('ev', 'events');
+    if (source === undefined) {
+      throw new Error('expected a table reference');
+    }
+    expect(isSameQuerySource(source, events())).toBe(true);
+
+    const rows = createRowsClient<{ id: number }>({
+      coordinator: db.coordinator,
+      query: source,
+      rowCount: 'none',
+      inputs: { orderBy: [{ column: 'id' }] },
+    });
+    await waitFor(() => {
+      expect(rows.store.state.rows.map((row) => Number(row.id))).toEqual([1, 2, 3, 4, 5]);
+    });
+    expect(rows.store.state.lastQuery).toContain('FROM "ev"."events"');
+    rows.destroy();
+
+    expect(() =>
+      createRowsClient({
+        coordinator: db.coordinator,
+        // @ts-expect-error tableRef() is typed as possibly undefined
+        query: tableRef(),
+        enabled: false,
+      }),
+    ).toThrowError(/Invalid query source \(undefined\)/);
   });
 
   test('a TableRefNode source receives the client-applied WHERE', async () => {

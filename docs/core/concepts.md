@@ -6,7 +6,7 @@ The mental model is "React Query for Mosaic": serializable intent flows in (sort
 
 ## The query factory
 
-Every client is fed by a `QuerySource`: a table name, a table reference, or a factory receiving a `QueryContext`. A plain string is always one table identifier: `'main.events'` renders `FROM "main.events"` and logs a [development-only](#when-development-warnings-fire) warning, once per client. For a schema-qualified table, pass `new TableRefNode(['main', 'events'])` from `@uwdata/mosaic-sql`, which renders `FROM "main"."events"`. `tableRef('main', 'events')` from this package builds the same node (see [mosaic-sql helpers](./sql-helpers.md)). A `string[]` is rejected, because mosaic-sql renders it as a cross join. The React hooks compare sources with `isSameQuerySource(a, b)`: table references compare by SQL form, strings and factories by identity. Factories cover everything else:
+Every client is fed by a `QuerySource`: a table name, a table reference, or a factory receiving a `QueryContext`. A plain string is always one table identifier: `'main.events'` renders `FROM "main.events"` and logs a [development-only](#when-development-warnings-fire) warning, once per client. For a schema-qualified table, pass `new TableRefNode(['main', 'events'])` from `@uwdata/mosaic-sql`, which renders `FROM "main"."events"`. mosaic-sql's `tableRef('main', 'events')` builds the same node, but it returns `undefined` when given no names, so TypeScript asks you to rule that out first. A `string[]` is rejected, because mosaic-sql renders it as a cross join. The React hooks compare sources with `isSameQuerySource(a, b)`: table references compare by SQL form, strings and factories by identity. Factories cover everything else:
 
 ```ts
 const client = createRowsClient({

@@ -2,37 +2,15 @@
 
 `@uwdata/mosaic-sql`'s public API is missing a few query-building pieces. Without them, apps write to private query fields or cast types, and that code breaks whenever mosaic-sql changes its internals. `@nozzleio/mosaic-core` (and `@nozzleio/react-mosaic`, which re-exports it) ships small typed helpers for these gaps instead.
 
-**These helpers are temporary.** Each one is removed, or becomes an alias, once mosaic-sql ships the equivalent. Mosaic SQL 0.36 ships its own `recursive_cte` and `tableRef`, so prefer those over `withRecursive` and `tableRef` in new code. Do not mix `withRecursive` and `recursive_cte` in one query. `selectStarExclude` builds its clause with mosaic-sql's own `star()` and only adds append-without-de-duplication (and quoting for a column named `*`) on top. Some of them depend on mosaic-sql internals (`_with`, `_select`), so the package's tests pin the exact SQL each one renders. A mosaic-sql upgrade that changes those internals fails the tests instead of breaking your queries.
+**These helpers are temporary.** Each one is removed once mosaic-sql ships the equivalent. `selectStarExclude` builds its clause with mosaic-sql's own `star()` and only adds append-without-de-duplication (and quoting for a column named `*`) on top. It depends on a mosaic-sql internal (`_select`), so the package's tests pin the exact SQL each one renders. A mosaic-sql upgrade that changes the result fails the tests instead of breaking your queries.
 
-| Helper                                    | Gap it covers                                              | Renders                                 |
-| ----------------------------------------- | ---------------------------------------------------------- | --------------------------------------- |
-| `withRecursive(query, name, body, opts?)` | `WITH RECURSIVE`; mosaic-sql 0.36 has `recursive_cte`      | `WITH RECURSIVE "name" AS (…)`          |
-| `selectStarExclude(query, columns)`       | Star `EXCLUDE` without `select()` de-duplication           | `SELECT * EXCLUDE ("a", "b")`           |
-| `sqlFromParts(strings, ...values)`        | `sql` only accepts a `TemplateStringsArray`                | Same as the `sql` tag                   |
-| `tableRef(...names)`                      | A qualified table name; mosaic-sql 0.36 exports `tableRef` | `"main"."events"`                       |
-| `andOrTrue(...clauses)`                   | `and()` with no clauses renders an empty string            | `TRUE` when empty, otherwise like `and` |
+| Helper                              | Gap it covers                                    | Renders                                 |
+| ----------------------------------- | ------------------------------------------------ | --------------------------------------- |
+| `selectStarExclude(query, columns)` | Star `EXCLUDE` without `select()` de-duplication | `SELECT * EXCLUDE ("a", "b")`           |
+| `sqlFromParts(strings, ...values)`  | `sql` only accepts a `TemplateStringsArray`      | Same as the `sql` tag                   |
+| `andOrTrue(...clauses)`             | `and()` with no clauses renders an empty string  | `TRUE` when empty, otherwise like `and` |
 
-## `withRecursive`
-
-```ts
-import { withRecursive } from '@nozzleio/mosaic-core';
-import { Query, literal, sql } from '@uwdata/mosaic-sql';
-
-const seed = Query.select({ n: literal(1) });
-const step = Query.from('t')
-  .select({ n: sql`n + 1` })
-  .where(sql`n < 3`);
-
-const query = withRecursive(Query.from('t').select('n'), 't', Query.unionAll(seed, step));
-// WITH RECURSIVE "t" AS (SELECT 1 AS "n" UNION ALL SELECT n + 1 AS "n" FROM "t" WHERE n < 3)
-// SELECT "n" FROM "t"
-```
-
-- It mutates and returns `query`, like `query.with()`.
-- The CTE is appended after any CTEs the query already has, in order, because DuckDB does not let a CTE reference one declared after it. `RECURSIVE` applies to the whole WITH clause, so it is rendered once, before the first CTE.
-- `options.materialized` (`true` / `false` / `null`, default `null`) and `options.columnNames` work like mosaic-sql's `cte()`.
-- Every WITH entry keeps its `name` and `query`, so Mosaic's pre-aggregation lineage still sees the CTE as a CTE. The usual workaround, a custom node, hides the CTE from lineage, and the pre-aggregator then treats the CTE name as a base table. A CTE whose body only reads one base table can still be pre-aggregated. A self-referencing body has no single base table, so those clients use the standard query path.
-- The recursive entry is a custom mosaic-sql node. mosaic-sql's generic `walk()` does not descend into its body. `deepClone()` does copy the body.
+For a recursive CTE or a schema-qualified table, use mosaic-sql directly. [Recursive CTEs and table references](#recursive-ctes-and-table-references) shows both with a client.
 
 ## `selectStarExclude`
 
@@ -73,16 +51,6 @@ sqlFromParts(['name = ', ''], "O'Reilly"); // name = O'Reilly (raw SQL, invalid 
 sqlFromParts(['name = ', ''], literal("O'Reilly")); // name = 'O''Reilly'
 ```
 
-## `tableRef`
-
-```ts
-tableRef('main', 'events'); // "main"."events"
-tableRef(['main', 'events']); // same, arrays are flattened
-tableRef('main.events'); // "main.events" (one identifier)
-```
-
-`tableRef` returns a `TableRefNode`, the same node as `new TableRefNode(['main', 'events'])`. Use it anywhere a client accepts a table reference as its `from` / query source (see [concepts](./concepts.md)). It throws if there are no names or a name is empty. mosaic-sql's own `tableRef` returns `undefined` for no names and accepts an empty one.
-
 ## `andOrTrue`
 
 ```ts
@@ -94,3 +62,42 @@ andOrTrue(eq('a', 1), isNull('b')); // (("a" = 1) AND ("b" IS NULL))
 The name is deliberately not `and`, so importing it never shadows mosaic-sql's own `and`.
 
 mosaic-sql's `and()` with no clauses renders `''`. `query.where()` skips empty predicates, so that case is safe there. Anywhere else (`not(…)`, a `CASE WHEN`, a `sql` template) an empty `and()` produces broken SQL. `andOrTrue` returns `TRUE` instead, which is the identity for AND. Null clauses are dropped, as `and()` drops them. Only top-level emptiness is detected. A nested empty `and()` / `or()` passed as a clause still renders empty, and an empty OR is not dropped because it is not neutral.
+
+## Recursive CTEs and table references
+
+mosaic-sql covers these itself, so this package has no helper for them. Pass `recursive_cte(name, query, options?)` to `query.with(…)`:
+
+```ts
+import { createRowsClient } from '@nozzleio/mosaic-core';
+import { Query, literal, recursive_cte, sql } from '@uwdata/mosaic-sql';
+
+const seed = Query.select({ n: literal(1) });
+const step = Query.from('t')
+  .select({ n: sql`n + 1` })
+  .where(sql`n < 3`);
+
+const counter = createRowsClient({
+  coordinator,
+  query: ({ where }) =>
+    Query.from('t')
+      .select('n')
+      .with(recursive_cte('t', Query.unionAll(seed, step)))
+      .where(where),
+});
+// WITH RECURSIVE "t" AS (SELECT 1 AS "n" UNION ALL SELECT n + 1 AS "n" FROM "t" WHERE n < 3)
+// SELECT "n" FROM "t"
+```
+
+A client can be pre-aggregated through a CTE whose body only reads one base table. A CTE that reads itself has no single base table, so those clients use the standard query path.
+
+For a schema-qualified table, pass a `TableRefNode`:
+
+```ts
+import { createRowsClient } from '@nozzleio/mosaic-core';
+import { TableRefNode } from '@uwdata/mosaic-sql';
+
+const events = createRowsClient({ coordinator, query: new TableRefNode(['main', 'events']) });
+// SELECT * FROM "main"."events"
+```
+
+mosaic-sql's `tableRef('main', 'events')` builds the same node. It returns `undefined` when given no names, and a client's `query` / `from` does not accept `undefined`, so check the result first.
