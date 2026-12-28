@@ -12,7 +12,9 @@
 import { withRecursive } from '@nozzleio/mosaic-core';
 
 const query = withRecursive(Query.from('t').select('n'), 't', body, { materialized: true });
+```
 
+```ts
 // After
 import { recursive_cte } from '@uwdata/mosaic-sql';
 
@@ -22,9 +24,10 @@ const query = Query.from('t')
 ```
 
 - The rendered SQL is the same, including `RECURSIVE` appearing once when the query has other CTEs. `materialized` and `columnNames` mean the same, and `usingKey` is new.
-- `withRecursive` threw a `TypeError` for an empty name or a body that is not a `Query`. `recursive_cte` checks neither: an empty name reaches the database as `""`, which DuckDB rejects, and a bad body throws when the query is rendered.
-- `columnNames` is typed `string[]`, so copy a readonly array. It is also kept by reference, so do not change the array afterwards.
-- mosaic-sql's `walk()` now visits the CTE's body, which it skipped before. `deepClone()` copies the body, as before.
+- mosaic-sql does not export a type for the options. Where you used `WithRecursiveOptions`, write `Parameters<typeof recursive_cte>[2]`.
+- `withRecursive` threw a `TypeError` for an empty name or a body that is not a `Query`. `recursive_cte` checks neither. An empty name reaches the database as `""`, which DuckDB rejects. Depending on its type, a body that is not a `Query` either throws when the query is rendered or renders as is (a `sql` fragment does).
+- `columnNames` is typed `string[]`, so copy a readonly array. It is also kept by reference, and shared by clones, so do not change the array afterwards.
+- `withRecursive` hid the body of the query's first CTE from mosaic-sql's `walk()`. `walk()` now visits every CTE body. `deepClone()` still copies the body, but a CTE node's own `clone()` is now shallow.
 
 **`tableRef` → mosaic-sql's `tableRef`, or `new TableRefNode([...])`.** Both build the same node and SQL as before:
 
@@ -33,12 +36,16 @@ const query = Query.from('t')
 import { tableRef } from '@nozzleio/mosaic-core';
 
 const events = tableRef('main', 'events');
+```
 
+```ts
 // After, when you know the names
 import { TableRefNode } from '@uwdata/mosaic-sql';
 
 const events = new TableRefNode(['main', 'events']);
+```
 
+```ts
 // After, when the names are built at runtime
 import { tableRef } from '@uwdata/mosaic-sql';
 
