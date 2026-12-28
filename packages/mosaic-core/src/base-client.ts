@@ -1030,7 +1030,15 @@ export abstract class BaseDataClient<
     if (!tableQuery) {
       return false;
     }
-    return this.#client.coordinator?.manager.sql(tableQuery) === sql;
+    // Rendered as the coordinator does for the error: a query its SQL dialect
+    // cannot express was never sent, and is reported in the default dialect.
+    let expected: string | undefined;
+    try {
+      expected = this.#client.coordinator?.manager.sql(tableQuery);
+    } catch {
+      expected = String(tableQuery);
+    }
+    return expected === sql;
   }
 
   /** Whether the client's table predates its latest inputs or Params. */

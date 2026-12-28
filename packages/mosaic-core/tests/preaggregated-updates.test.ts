@@ -19,7 +19,7 @@ import {
   clausePoint,
 } from '@uwdata/mosaic-core';
 import type { ClauseSource, Connector, ConnectorRequest } from '@uwdata/mosaic-core';
-import { Query, count, sql } from '@uwdata/mosaic-sql';
+import { Query, count, duckDBCodeGenerator, sql } from '@uwdata/mosaic-sql';
 import { describe, expect, test } from 'vitest';
 
 import { createValuesClient } from '../src/index';
@@ -601,6 +601,31 @@ describe('falling back from a table', () => {
     expect(client.store.state).toMatchObject({ status: 'success', values: { n: 4 } });
     expect(log.some((entry) => entry.status === 'error')).toBe(false);
     sibling.destroy();
+    client.destroy();
+  });
+
+  test("a table query the SQL dialect cannot express settles with the client's own query", async () => {
+    const { coordinator, filterBy, client, builds, queries, log } = await createHeldClient();
+    const dialect = Object.create(duckDBCodeGenerator) as typeof duckDBCodeGenerator;
+    dialect.toString = (node) => {
+      const text = duckDBCodeGenerator.toString(node);
+      if (text.includes('preagg_')) {
+        throw new Error('unsupported');
+      }
+      return text;
+    };
+    coordinator.manager.sqlCodegen(dialect);
+
+    filterBy.update(sport('swim'));
+    builds[0]!.resolve();
+    await settle(0);
+    // The query on the table never reached the database.
+    expect(queries).toHaveLength(2);
+    expect(queries[1]!.sql).toContain('FROM "t"');
+    queries[1]!.resolve(4);
+    await settle(0);
+    expect(client.store.state).toMatchObject({ status: 'success', values: { n: 4 }, error: null });
+    expect(log.some((entry) => entry.status === 'error')).toBe(false);
     client.destroy();
   });
 
