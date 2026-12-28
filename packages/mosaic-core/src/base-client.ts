@@ -57,8 +57,12 @@ interface RequestOrigin<TInputs extends object> {
 interface PendingCall<TInputs extends object> extends RequestOrigin<TInputs> {
   /** Upstream's latest delivery to the client when the call was made. */
   delivery: Promise<unknown> | undefined;
+  /** The coordinator connection the call was made on. */
+  connection: unknown;
   /** The table update the call belongs to; `null` for the client's own query. */
   update: TableUpdate<TInputs> | null;
+  /** Whether that update had a table to read when the call was made. */
+  tableBuilt: boolean;
 }
 
 /** A main-query request the coordinator has issued and not answered yet. */
@@ -73,6 +77,8 @@ interface InflightRequest<TInputs extends object> extends RequestOrigin<TInputs>
 interface TableUpdate<TInputs extends object> {
   id: number;
   inputs: TInputs;
+  /** The coordinator's entry for the table (see `#preaggregationEntry`). */
+  entry: unknown;
   /** The coordinator has announced the update and waits for its table. */
   announced: boolean;
   /** A query on the table is in flight. */
@@ -494,13 +500,18 @@ export abstract class BaseDataClient<
    */
   #requestCoalescedUpdate(): void {
     this.#outdatedEntry = this.#preaggregationEntry();
-    if (this.#client.enabled) {
-      // The coalesced request is now the one the store waits on; a result
-      // from an older in-flight request landing before the flush fires must
-      // not report success for the newer inputs (see `#settle`).
-      this.#nextRequestId();
-      this.patchState({ status: 'pending' } as Partial<TState>);
+    if (!this.#client.enabled) {
+      // Upstream records the request and issues it as soon as the client is
+      // enabled, as its own `requestUpdate` does.
+      this.#cancelCoalescedUpdate();
+      void this.#client.requestQuery();
+      return;
     }
+    // The coalesced request is now the one the store waits on; a result
+    // from an older in-flight request landing before the flush fires must
+    // not report success for the newer inputs (see `#settle`).
+    this.#nextRequestId();
+    this.patchState({ status: 'pending' } as Partial<TState>);
     if (this.#coalesceHandle !== null) {
       // A fallback flush is already pending and reads the latest state when
       // it fires, so it covers this trigger too — even if the tab became
@@ -901,7 +912,13 @@ export abstract class BaseDataClient<
       update = this.#tableUpdate;
       origin = { id: update.id, sql: null, inputs: update.inputs };
     }
-    this.#pendingCall = { ...origin, update, delivery: this.#latestDelivery() };
+    this.#pendingCall = {
+      ...origin,
+      update,
+      tableBuilt: update !== null && hasTable(update.entry),
+      delivery: this.#latestDelivery(),
+      connection: this.#connection(),
+    };
     if (origin.id === this.#latestRequest || this.#isOutdatedTable()) {
       this.patchState({ status: 'pending' } as Partial<TState>);
     }
@@ -921,7 +938,12 @@ export abstract class BaseDataClient<
       return;
     }
     this.#pendingCall = null;
-    const { id, sql, inputs, update } = call;
+    const { id, sql, inputs, update, tableBuilt, connection } = call;
+    if (connection !== this.#connection()) {
+      // The client has been disconnected since; nothing will answer the call.
+      this.#tableUpdate = null;
+      return;
+    }
     if (this.#latestDelivery() === call.delivery) {
       // The coordinator announced a table update.
       if (update !== null) {
@@ -929,18 +951,24 @@ export abstract class BaseDataClient<
         return;
       }
       // Someone else built the client's query just before the announcement.
-      this.#tableUpdate = { id, inputs, announced: true, reading: false };
+      this.#tableUpdate = {
+        id,
+        inputs,
+        entry: this.#preaggregationEntry(),
+        announced: true,
+        reading: false,
+      };
       return;
     }
-    if (update !== null && !update.announced) {
-      // A query from outside the client (`Coordinator.updateClient`).
+    // A request without a table to read comes from outside the client
+    // (`Coordinator.updateClient`), and replaces the update.
+    const table = update?.announced && tableBuilt ? update : null;
+    if (table === null) {
       this.#tableUpdate = null;
-    }
-    const table = update?.announced ? update : null;
-    if (table !== null) {
+    } else {
       table.reading = true;
     }
-    this.#inflight.push({ id, sql, inputs, update: table, connection: this.#connection() });
+    this.#inflight.push({ id, sql, inputs, update: table, connection });
   }
 
   /**
@@ -960,6 +988,7 @@ export abstract class BaseDataClient<
     const update = {
       id: this.#nextRequestId(),
       inputs: this.inputs,
+      entry: this.#preaggregationEntry(),
       announced: false,
       reading: false,
     };
@@ -1150,6 +1179,11 @@ export abstract class BaseDataClient<
     havingBy.addEventListener('value', listener);
     this.onDestroy(() => havingBy.removeEventListener('value', listener));
   }
+}
+
+/** Whether a pre-aggregation entry of the coordinator has a built table. */
+function hasTable(entry: unknown): boolean {
+  return entry instanceof Object && 'table' in entry && entry.table !== null;
 }
 
 /**

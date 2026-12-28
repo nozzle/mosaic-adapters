@@ -712,6 +712,22 @@ describe('requests made through Mosaic itself', () => {
     client.destroy();
   });
 
+  test('a custom query that fails while a table builds is an error', async () => {
+    const { coordinator, filterBy, client, builds, queries } = await createHeldClient();
+
+    filterBy.update(sport('swim'));
+    await settle(0);
+    void coordinator.updateClient(client.mosaicClient, 'SELECT nope');
+    await settle(0);
+    queries[1]!.reject(new Error('boom'));
+    builds[0]!.resolve();
+    await settle(0);
+    // The query replaced the update, so nothing else follows.
+    expect(queries).toHaveLength(2);
+    expect(client.store.state.status).toBe('error');
+    client.destroy();
+  });
+
   test('a custom query that fails is an error', async () => {
     const { coordinator, client, queries } = await createHeldClient();
 
@@ -725,6 +741,32 @@ describe('requests made through Mosaic itself', () => {
 });
 
 describe('a table built from older Param values', () => {
+  test.each([true, false])(
+    'an answer from before a change made while disabled never shows once re-enabled (pre-aggregation %s)',
+    async (preagg) => {
+      const { coordinator, filterBy, $min, client, builds, queries, log } =
+        await createHeldClient();
+      coordinator.preaggregator.enabled = preagg;
+      filterBy.update(sport('swim'));
+      builds[0]?.resolve();
+      await settle(0);
+      expect(queries).toHaveLength(2);
+
+      client.setEnabled(false);
+      $min.update(70);
+      client.setEnabled(true);
+      queries[1]!.resolve(99);
+      await settle(0);
+      expect(client.store.state.status).toBe('pending');
+      expect(queries).toHaveLength(3);
+      queries[2]!.resolve(3);
+      await settle(0);
+      expect(client.store.state).toMatchObject({ status: 'success', values: { n: 3 } });
+      expect(log.some((entry) => entry.n === 99)).toBe(false);
+      client.destroy();
+    },
+  );
+
   test('its answer never shows when the value changed while the client was disabled', async () => {
     const { filterBy, $min, client, builds, queries, log } = await createHeldClient();
     filterBy.update(sport('swim'));
@@ -738,6 +780,7 @@ describe('a table built from older Param values', () => {
     client.setEnabled(true);
     filterBy.update(sport('run'));
     for (let round = 0; round < 4; round += 1) {
+      builds[1]?.resolve();
       for (const query of queries) {
         if (!query.settled) {
           query.resolve(query.sql.includes('preagg_1') ? 99 : 0);
@@ -887,6 +930,32 @@ describe('cancellation and clearing', () => {
     expect(log.some((entry) => entry.status === 'error')).toBe(false);
     client.destroy();
   });
+
+  test.each(['a query', 'a table read'])(
+    'a client reconnected after clear() forgets %s that was in flight',
+    async (kind) => {
+      const { coordinator, filterBy, client, builds, queries } = await createHeldClient();
+      if (kind === 'a query') {
+        void client.refetch();
+      } else {
+        filterBy.update(sport('swim'));
+        builds[0]!.resolve();
+      }
+      await settle(0);
+      expect(queries).toHaveLength(2);
+
+      coordinator.clear();
+      coordinator.connect(client.mosaicClient);
+      for (const n of [11, 12, 13]) {
+        await settle(0);
+        queries.at(-1)!.resolve(n);
+        await settle(0);
+        expect(client.store.state).toMatchObject({ status: 'success', values: { n } });
+        void client.refetch();
+      }
+      client.destroy();
+    },
+  );
 
   test('a client reconnected after clear() settles, whatever it was waiting for', async () => {
     const { coordinator, filterBy, client, queries } = await createHeldClient();
