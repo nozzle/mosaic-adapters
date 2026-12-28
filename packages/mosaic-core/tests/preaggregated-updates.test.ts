@@ -19,7 +19,7 @@ import {
   clausePoint,
 } from '@uwdata/mosaic-core';
 import type { ClauseSource, Connector, ConnectorRequest } from '@uwdata/mosaic-core';
-import { Query, TableRefNode, count, sql } from '@uwdata/mosaic-sql';
+import { Query, count, sql } from '@uwdata/mosaic-sql';
 import { describe, expect, test } from 'vitest';
 
 import { createValuesClient } from '../src/index';
@@ -958,23 +958,26 @@ describe('requests made through Mosaic itself', () => {
     client.destroy();
   });
 
-  // The connector names tables, so another table may share all or part of the
-  // name of a pre-aggregated one (here `mosaic.preagg_1`).
-  test.each([[['preagg_1']], [['archive', 'mosaic', 'preagg_1']], [['mosaic', 'preagg_10']]])(
-    'a custom query on %j is not taken for a read of the pre-aggregated table',
-    async (path) => {
+  test.each([
+    'SELECT count(*) AS "n" FROM "preagg_1"',
+    'SELECT count(*) AS "n" FROM "archive"."mosaic"."preagg_1"',
+    'SELECT count(*) AS "n" FROM "archive". "mosaic"."preagg_1"',
+    'SELECT count(*) AS "n" FROM "mosaic"."preagg_1"."events"',
+    'SELECT "mosaic"."preagg_1" AS "n" FROM "t"',
+    'SELECT count(*) AS "n" FROM "mosaic"."preagg_1"',
+  ])(
+    'a failed custom query is not taken for a read of the table mosaic.preagg_1: %s',
+    async (custom) => {
       const { coordinator, filterBy, client, builds, queries } = await createHeldClient();
       filterBy.update(sport('swim'));
       builds[0]!.resolve();
       await settle(0);
+      expect(queries[1]!.sql).toContain('FROM "mosaic"."preagg_1"');
       queries[1]!.resolve(4);
       await settle(0);
 
       filterBy.update(sport('run'));
-      void coordinator.updateClient(
-        client.mosaicClient,
-        Query.from(new TableRefNode(path)).select({ n: count() }),
-      );
+      void coordinator.updateClient(client.mosaicClient, custom);
       await settle(0);
       queries[2]!.reject(new Error('boom'));
       await settle(0);

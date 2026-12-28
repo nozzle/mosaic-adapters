@@ -1,7 +1,7 @@
 import { Store } from '@tanstack/store';
 import { makeClient } from '@uwdata/mosaic-core';
 import type { MosaicClient, QueryError, Selection } from '@uwdata/mosaic-core';
-import { Query, TableRefNode } from '@uwdata/mosaic-sql';
+import { Query } from '@uwdata/mosaic-sql';
 import type { FilterExpr, Query as MosaicQuery, SelectQuery } from '@uwdata/mosaic-sql';
 
 import { mirrorClientMeta } from './client-meta';
@@ -61,18 +61,21 @@ interface PendingCall<TInputs extends object> extends RequestOrigin<TInputs> {
   connection: unknown;
   /** The table update the call belongs to; `null` for the client's own query. */
   update: TableUpdate<TInputs> | null;
-  /** The client's pre-aggregation entry when the call was made. */
-  entry: unknown;
-  /** SQL reference to the update's table when the call was made, if it was built. */
-  table: string | null;
+  /** Builds the update's query on its table, if the call announces an update. */
+  buildTableQuery: TableQueryBuilder | null;
+  /** The update's query on its table, if the call issues it. */
+  tableQuery: MosaicQuery | null;
 }
+
+/** Builds the coordinator's query on the table of a selection update. */
+type TableQueryBuilder = () => MosaicQuery;
 
 /** A main-query request the coordinator has issued and not answered yet. */
 interface InflightRequest<TInputs extends object> extends RequestOrigin<TInputs> {
   /** The table update that issued it; `null` for any other query. */
   update: TableUpdate<TInputs> | null;
-  /** SQL reference to the table it reads; the coordinator may replace the table meanwhile. */
-  table: string | null;
+  /** That update's query on its table, as it was when the request was issued. */
+  tableQuery: MosaicQuery | null;
   /** The coordinator connection it was issued on. */
   connection: unknown;
 }
@@ -81,10 +84,8 @@ interface InflightRequest<TInputs extends object> extends RequestOrigin<TInputs>
 interface TableUpdate<TInputs extends object> {
   id: number;
   inputs: TInputs;
-  /** The coordinator's entry for the table (see `#preaggregationEntry`). */
-  entry: unknown;
-  /** The coordinator has announced the update and waits for its table. */
-  announced: boolean;
+  /** Set once the coordinator has announced the update; `null` before. */
+  buildTableQuery: TableQueryBuilder | null;
   /** A query on the table is in flight. */
   reading: boolean;
 }
@@ -301,8 +302,7 @@ export abstract class BaseDataClient<
         }
         const request = this.#takeAnswered();
         const update = request?.update ?? null;
-        const table = request?.table ?? null;
-        if (update !== null && table !== null && readsTable(error.sql, table)) {
+        if (update !== null && this.#isTableQuery(error.sql, request?.tableQuery)) {
           // Upstream answers a failed query on a pre-aggregated table by
           // retrying it (after rebuilding a dropped table) or by issuing the
           // client's own query, so the store keeps waiting. If a newer
@@ -925,8 +925,8 @@ export abstract class BaseDataClient<
     this.#pendingCall = {
       ...origin,
       update,
-      entry: this.#preaggregationEntry(),
-      table: update === null ? null : this.#tableReference(update.entry),
+      buildTableQuery: this.#tableQueryBuilder(),
+      tableQuery: update?.buildTableQuery?.() ?? null,
       delivery: this.#latestDelivery(),
       connection: this.#connection(),
     };
@@ -949,7 +949,7 @@ export abstract class BaseDataClient<
       return;
     }
     this.#pendingCall = null;
-    const { id, sql, inputs, update, entry, table, connection } = call;
+    const { id, sql, inputs, update, buildTableQuery, tableQuery, connection } = call;
     if (connection !== this.#connection()) {
       // The client has been disconnected since; nothing will answer the call.
       this.#tableUpdate = null;
@@ -959,28 +959,26 @@ export abstract class BaseDataClient<
       // The coordinator announced a table update.
       if (update !== null) {
         // It replaces one announced before it, and may have another table.
-        update.announced = true;
-        update.entry = entry;
+        update.buildTableQuery = buildTableQuery;
         return;
       }
       // Someone else built the client's query just before the announcement.
       this.#tableUpdate = {
         id,
         inputs,
-        entry,
-        announced: true,
+        buildTableQuery,
         reading: false,
       };
       return;
     }
-    const reader = update?.announced ? update : null;
+    const reader = update?.buildTableQuery ? update : null;
     if (reader === null) {
       // The client's own query, or one from outside it (`Coordinator.updateClient`).
       this.#tableUpdate = null;
     } else {
       reader.reading = true;
     }
-    this.#inflight.push({ id, sql, inputs, update: reader, table, connection });
+    this.#inflight.push({ id, sql, inputs, update: reader, tableQuery, connection });
   }
 
   /**
@@ -1000,8 +998,7 @@ export abstract class BaseDataClient<
     const update = {
       id: this.#nextRequestId(),
       inputs: this.inputs,
-      entry: this.#preaggregationEntry(),
-      announced: false,
+      buildTableQuery: null,
       reading: false,
     };
     if (this.#isOutdatedTable()) {
@@ -1012,25 +1009,34 @@ export abstract class BaseDataClient<
   }
 
   /**
-   * The full reference to the table of a pre-aggregation entry, as the
-   * coordinator renders it in SQL; `null` before the table is built. A failed
-   * request read the table exactly when its SQL has this reference in it.
+   * How the coordinator will query the client's table for the selection update
+   * it is announcing. It keeps the entry and the active clause of that moment,
+   * and so does this; the table is the one the entry has when it is called.
    */
-  #tableReference(entry: unknown): string | null {
-    if (!(entry instanceof Object) || !('table' in entry)) {
+  #tableQueryBuilder(): TableQueryBuilder | null {
+    const entry = this.#preaggregationEntry();
+    const active = this.#client.filterBy?.active;
+    if (!entry || !('query' in entry) || !active) {
       return null;
     }
-    const { table } = entry;
-    if (!(table instanceof TableRefNode)) {
-      return null;
+    return () => entry.query(active);
+  }
+
+  /**
+   * Whether a failed request was the update's query on its table, not a custom
+   * query issued meanwhile (`Coordinator.updateClient`).
+   */
+  #isTableQuery(sql: string, tableQuery: MosaicQuery | null | undefined): boolean {
+    if (!tableQuery) {
+      return false;
     }
-    return table.toString(this.#client.coordinator?.manager.sqlCodegen());
+    return this.#client.coordinator?.manager.sql(tableQuery) === sql;
   }
 
   /** Whether the client's table predates its latest inputs or Params. */
   #isOutdatedTable(): boolean {
     const entry = this.#preaggregationEntry();
-    return entry instanceof Object && 'result' in entry && entry === this.#outdatedEntry;
+    return !!entry && 'query' in entry && entry === this.#outdatedEntry;
   }
 
   /**
@@ -1049,7 +1055,7 @@ export abstract class BaseDataClient<
   }
 
   /** The coordinator's pre-aggregation entry for this client; `undefined` without one. */
-  #preaggregationEntry(): unknown {
+  #preaggregationEntry() {
     return this.#client.coordinator?.preaggregator.entries.get(this.#client);
   }
 
@@ -1209,16 +1215,6 @@ export abstract class BaseDataClient<
     havingBy.addEventListener('value', listener);
     this.onDestroy(() => havingBy.removeEventListener('value', listener));
   }
-}
-
-/**
- * Whether `sql` contains the full table reference `table`. After a dot it is
- * the end of a longer reference, to a table in another catalog.
- */
-function readsTable(sql: string, table: string): boolean {
-  return sql.split(table).some((before, index, parts) => {
-    return index < parts.length - 1 && !before.endsWith('.');
-  });
 }
 
 /**
