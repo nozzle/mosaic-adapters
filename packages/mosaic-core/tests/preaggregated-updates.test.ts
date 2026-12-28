@@ -19,7 +19,7 @@ import {
   clausePoint,
 } from '@uwdata/mosaic-core';
 import type { ClauseSource, Connector, ConnectorRequest } from '@uwdata/mosaic-core';
-import { Query, count, sql } from '@uwdata/mosaic-sql';
+import { Query, TableRefNode, count, sql } from '@uwdata/mosaic-sql';
 import { describe, expect, test } from 'vitest';
 
 import { createValuesClient } from '../src/index';
@@ -958,27 +958,30 @@ describe('requests made through Mosaic itself', () => {
     client.destroy();
   });
 
-  test('a custom query on a base table that shares its name with the pre-aggregated one is an error if it fails', async () => {
-    const { coordinator, filterBy, client, builds, queries } = await createHeldClient();
-    // The connector names tables, so it may reuse a base table's name in its
-    // own schema: here `mosaic.preagg_1`.
-    filterBy.update(sport('swim'));
-    builds[0]!.resolve();
-    await settle(0);
-    queries[1]!.resolve(4);
-    await settle(0);
+  // The connector names tables, so another table may share all or part of the
+  // name of a pre-aggregated one (here `mosaic.preagg_1`).
+  test.each([[['preagg_1']], [['archive', 'mosaic', 'preagg_1']], [['mosaic', 'preagg_10']]])(
+    'a custom query on %j is not taken for a read of the pre-aggregated table',
+    async (path) => {
+      const { coordinator, filterBy, client, builds, queries } = await createHeldClient();
+      filterBy.update(sport('swim'));
+      builds[0]!.resolve();
+      await settle(0);
+      queries[1]!.resolve(4);
+      await settle(0);
 
-    filterBy.update(sport('run'));
-    void coordinator.updateClient(
-      client.mosaicClient,
-      Query.from('preagg_1').select({ n: count() }),
-    );
-    await settle(0);
-    queries[2]!.reject(new Error('boom'));
-    await settle(0);
-    expect(client.store.state.status).toBe('error');
-    client.destroy();
-  });
+      filterBy.update(sport('run'));
+      void coordinator.updateClient(
+        client.mosaicClient,
+        Query.from(new TableRefNode(path)).select({ n: count() }),
+      );
+      await settle(0);
+      queries[2]!.reject(new Error('boom'));
+      await settle(0);
+      expect(client.store.state.status).toBe('error');
+      client.destroy();
+    },
+  );
 
   test('a custom query that fails is an error', async () => {
     const { coordinator, client, queries } = await createHeldClient();

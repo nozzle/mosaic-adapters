@@ -302,7 +302,7 @@ export abstract class BaseDataClient<
         const request = this.#takeAnswered();
         const update = request?.update ?? null;
         const table = request?.table ?? null;
-        if (update !== null && table !== null && error.sql.includes(table)) {
+        if (update !== null && table !== null && readsTable(error.sql, table)) {
           // Upstream answers a failed query on a pre-aggregated table by
           // retrying it (after rebuilding a dropped table) or by issuing the
           // client's own query, so the store keeps waiting. If a newer
@@ -1209,6 +1209,16 @@ export abstract class BaseDataClient<
     havingBy.addEventListener('value', listener);
     this.onDestroy(() => havingBy.removeEventListener('value', listener));
   }
+}
+
+/**
+ * Whether `sql` contains the full table reference `table`. After a dot it is
+ * the end of a longer reference, to a table in another catalog.
+ */
+function readsTable(sql: string, table: string): boolean {
+  return sql.split(table).some((before, index, parts) => {
+    return index < parts.length - 1 && !before.endsWith('.');
+  });
 }
 
 /**

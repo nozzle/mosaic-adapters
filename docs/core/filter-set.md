@@ -77,7 +77,7 @@ filters.batch((tx) => {
 Nothing changes unless you call `batch`. What it saves depends on how a client follows the target:
 
 - **Clients on Mosaic's own selection path** (vgplot marks, and data clients that can pre-aggregate or set `coalesceFilterBy: false`) run about two query rounds for several writes in one tick: the first write queries right away, on an intermediate state, and Mosaic's coordinator holds the rest back until that query has answered, then queries only the newest value. (The coordinator's `maxPendingUpdates` option, default `1`, sets how many updates may be in flight. With a higher limit, a crossfilter target can run one round per write.)
-- **[Coalesced](./concepts.md#one-query-per-action) data clients** already run one round.
+- **[Coalesced](./concepts.md#one-query-per-action) data clients** usually run one round already.
 
 Batched, every client runs one round. In detail:
 
