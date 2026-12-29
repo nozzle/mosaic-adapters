@@ -71,6 +71,8 @@ interface PendingCall<TInputs extends object> extends RequestOrigin<TInputs> {
 interface BuiltQuery<TInputs extends object> {
   sql: string;
   ctx: QueryContext<TInputs>;
+  /** The query as handed to Mosaic. */
+  query: MosaicQuery | string;
   /** Whether the client had a pre-aggregation entry at the time. */
   hadEntry: boolean;
 }
@@ -359,9 +361,11 @@ export abstract class BaseDataClient<
     // `makeClient` first requests a query a microtask from now, after `prepare`.
     const requestQuery = this.#client.requestQuery.bind(this.#client);
     this.#client.requestQuery = (explicit) => {
-      // An explicit query is sent as is: no build, and none before it, is its own.
+      // An explicit query is sent as is, so only a build of that query is its own.
       this.#requesting = !explicit;
-      this.#lastBuilt = null;
+      if (this.#lastBuilt?.query !== explicit) {
+        this.#lastBuilt = null;
+      }
       try {
         return requestQuery(explicit);
       } finally {
@@ -813,20 +817,18 @@ export abstract class BaseDataClient<
    *   the predicate short-circuits. The query still needs the other clauses.
    * - The pre-aggregation optimizer reading the query without its filter, to
    *   see where the filter applies. Filters added here would look like part of
-   *   the query, and the optimizer would give up on the client. This query is
-   *   never submitted.
+   *   the query, and the optimizer would give up on the client.
    */
   #materialize(filter: FilterExpr | null | undefined): MosaicQuery | string | null {
     const requested = this.#requesting;
     this.#requesting = false;
-    const filtered = filter !== undefined && filter !== null;
-    if (!filtered && !requested) {
-      const unfiltered = this.buildQuery(this.createContext([]));
-      return unfiltered === null || typeof unfiltered === 'string'
-        ? unfiltered
-        : freezeQueryParams(unfiltered);
+    let where: FilterExpr = [];
+    if (filter !== undefined && filter !== null) {
+      where = filter;
+    } else if (requested) {
+      where = this.#currentWhere();
     }
-    const ctx = this.createContext(filtered ? filter : this.#currentWhere());
+    const ctx = this.createContext(where);
     const query = this.#buildTracked(ctx);
     if (query === null) {
       // No query issued this round: `lastQuery` is explicitly `null` rather
@@ -848,11 +850,15 @@ export abstract class BaseDataClient<
       return null;
     }
     const sql = String(query);
-    // The optimizer also passes filters to analyze the query, so nothing else
+    // The coordinator renders the query again when it sends, consolidates,
+    // caches or reports it; freezing its Params keeps all of those at `sql`.
+    const frozen = typeof query === 'string' ? query : freezeQueryParams(query);
+    // The optimizer also builds the query, to analyze it, so nothing else
     // happens until the coordinator submits this one (see `#onPending`).
     const built = {
       sql,
       ctx,
+      query: frozen,
       hadEntry: this.#preaggregationEntry() !== undefined,
     };
     this.#lastBuilt = built;
@@ -861,12 +867,7 @@ export abstract class BaseDataClient<
         this.#lastBuilt = null;
       }
     });
-    if (typeof query === 'string') {
-      return query;
-    }
-    // The coordinator renders the query again when it sends, consolidates,
-    // caches or reports it; freezing its Params keeps all of those at `sql`.
-    return freezeQueryParams(query);
+    return frozen;
   }
 
   /**
