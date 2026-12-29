@@ -1,5 +1,45 @@
 # @nozzleio/react-mosaic
 
+## 0.17.0
+
+### Minor Changes
+
+- [`9cc98f5`](https://github.com/nozzle/mosaic-adapters/commit/9cc98f523eb19aa565fd57fbec8b344bde550073) Thanks [@SeanCassiere](https://github.com/SeanCassiere)! - **Breaking:** require Mosaic 0.37.0. The `@uwdata/mosaic-core`, `@uwdata/mosaic-sql` and `@uwdata/vgplot` peer ranges are now `>=0.37.0 <1`, so apps must upgrade Mosaic alongside this release.
+
+  - **Wrong results after some filter changes are fixed in Mosaic.** A pre-aggregated table could keep old filters after `selection.reset()`, or when two sources changed a Selection in quick succession. If you set `filterStable: false` or batched writes only to avoid this, you can undo that.
+  - **Data clients still pre-aggregate on Mosaic 0.37.** Earlier releases of this library accept Mosaic 0.37 too, but there most of their selection updates fall back to standard queries: correct, but slower.
+  - **A Selection passed as both `filterBy` and `havingBy` no longer pre-aggregates.** The table kept the `HAVING` filter it was built with, so later changes could return wrong rows.
+  - **A client's own `HAVING` filter no longer drops the others.** On a crossfilter Selection, a re-query made while the client's own clause was the active one left out every `havingBy` clause, not just its own.
+  - **`lastQuery` and `rowCount: 'query'` follow issued queries.** Mosaic also builds a client's query only to analyze it, for example when a source is activated. That on its own no longer changes `lastQuery` or sends a COUNT query. Rows clients with `rowCount: 'query'` are no longer pre-aggregated unless you pass `filterStable: true`, because `totalRows` could leave out the active filter.
+  - **Filters below an `ORDER BY … LIMIT` are safe with the default `filterStable`.** Mosaic now uses the standard query for them.
+  - **Histogram bins can change slightly.** Mosaic now puts values on decimal bin edges in the right bin.
+
+- [#345](https://github.com/nozzle/mosaic-adapters/pull/345) [`d343e5c`](https://github.com/nozzle/mosaic-adapters/commit/d343e5c5256786cccfe658d93145e078e1a520dc) Thanks [@SeanCassiere](https://github.com/SeanCassiere)! - **Breaking:** remove the `sqlFromParts` helper and its `SqlTemplateValue` type. It was a stopgap, and since Mosaic 0.37 the `sql` tag from `@uwdata/mosaic-sql` accepts string parts built at runtime. There is no alias.
+
+  ```ts
+  // Before
+  import { sqlFromParts } from '@nozzleio/mosaic-core';
+
+  sqlFromParts(['coalesce(', ', ', ')'], column('a'), 0);
+  ```
+
+  ```ts
+  // After
+  import { sql } from '@uwdata/mosaic-sql';
+
+  sql(['coalesce(', ', ', ')'], column('a'), 0);
+  ```
+
+  Both render the same SQL. Two things differ:
+
+  - **No argument checks.** `sqlFromParts` threw a `RangeError` unless there was exactly one more part than values, and a `TypeError` for a part that was not a string. `sql` checks neither: a missing part can render as `undefined`, and extra parts are dropped.
+  - **The value type.** Replace `SqlTemplateValue` with `Parameters<typeof sql>[1]`.
+
+### Patch Changes
+
+- Updated dependencies [[`9cc98f5`](https://github.com/nozzle/mosaic-adapters/commit/9cc98f523eb19aa565fd57fbec8b344bde550073), [`d343e5c`](https://github.com/nozzle/mosaic-adapters/commit/d343e5c5256786cccfe658d93145e078e1a520dc)]:
+  - @nozzleio/mosaic-core@0.15.0
+
 ## 0.16.0
 
 ### Minor Changes
