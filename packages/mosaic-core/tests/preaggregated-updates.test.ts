@@ -1473,6 +1473,45 @@ describe('queries Mosaic builds only to analyze them', () => {
     },
   );
 
+  test.each(['updateClient', 'requestQuery'])(
+    'a query the client built keeps its row count and SQL when sent through %s',
+    async (method) => {
+      const db = await createAthletesDb();
+      const filterBy = Selection.crossfilter();
+      const client = createRowsClient({
+        coordinator: db.coordinator,
+        query: 'athletes',
+        filterBy,
+        rowCount: 'query',
+      });
+      filterBy.update(sport('swim'));
+      await waitFor(() => {
+        expect(client.store.state).toMatchObject({ status: 'success', totalRows: 4 });
+      });
+      await settle();
+
+      const { mosaicClient } = client;
+      for (const [filter, rows] of [
+        [sql`sport = 'run'`, 2],
+        [undefined, 6],
+      ] as const) {
+        const query = mosaicClient.query(filter) as Query;
+        if (method === 'updateClient') {
+          await db.coordinator.updateClient(mosaicClient, query);
+        } else {
+          await mosaicClient.requestQuery(query);
+        }
+        await waitFor(() => {
+          expect(client.store.state).toMatchObject({ status: 'success', totalRows: rows });
+        });
+        expect(client.store.state.rows).toHaveLength(rows);
+        expect(client.store.state.lastQuery).toBe(String(query));
+        expect(client.store.state.settled?.query).toBe(String(query));
+      }
+      client.destroy();
+    },
+  );
+
   test('activating a source during a custom request reads the query unfiltered', async () => {
     const db = await createAthletesDb();
     const filterBy = Selection.crossfilter();
