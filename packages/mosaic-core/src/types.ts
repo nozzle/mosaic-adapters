@@ -89,8 +89,8 @@ export interface QueryContext<TInputs extends object> {
    */
   where: FilterExpr;
   /**
-   * `havingBy.predicate(client)` — the WHERE/HAVING routing extension; `[]`
-   * when empty. Subject to the same development-only warning as `where`.
+   * The `havingBy` predicate — the WHERE/HAVING routing extension,
+   * self-excluded like `where`; `[]` when empty. Subject to the same development-only warning as `where`.
    */
   having: FilterExpr;
   /** Current serializable inputs. Only consume these with `inputMode: 'manual'`. */
@@ -119,15 +119,15 @@ export interface DataClientState<TInputs extends object> {
    */
   error: Error | null;
   /**
-   * Echo of the inputs the last built main query was built from — never a
-   * source of truth. Written when the query is built, so while a re-query is
+   * Echo of the inputs the last issued main query was built from — never a
+   * source of truth. Written when the query is issued, so while a re-query is
    * pending it already describes the new request, not the payload on screen
    * (see `settled`).
    */
   inputs: TInputs;
   /**
-   * SQL of the last built main query (observability); `null` after an empty
-   * round. Written when the query is built, so while a re-query is pending it
+   * SQL of the last main query this client issued (observability); `null`
+   * after an empty round. Written when the query is issued, so while a re-query is pending it
    * already describes the new request, not the payload on screen (see
    * `settled`).
    */
@@ -142,7 +142,7 @@ export interface DataClientState<TInputs extends object> {
    *   cancelled or superseded request leaves it untouched, as it leaves the
    *   payload untouched.
    * - `settled.query !== lastQuery` means the payload answers an older query
-   *   than the last one built (a re-query is pending or failed).
+   *   than the last one issued (a re-query is pending or failed).
    *
    * `query` is `null` for an empty round (`lastQuery` is `null` too) and for
    * a response this client did not build the SQL for — notably updates
@@ -195,7 +195,8 @@ export interface DataClientOptions<TInputs extends object> {
    * Passed through to MosaicClient; gates pre-aggregation. Default true
    * (upstream parity). `true` promises that filtering can't change which
    * groups the query produces — fixed histogram bins qualify, a `GROUP BY` over
-   * a data key usually does not.
+   * a data key usually does not. Forced to `false` by a non-empty `skipSources`
+   * and by one Selection passed as both `filterBy` and `havingBy`.
    */
   filterStable?: boolean;
   /**
@@ -219,8 +220,8 @@ export interface DataClientOptions<TInputs extends object> {
    * share — instead of upstream `Coordinator.updateSelection`. Default `true`.
    *
    * Only applies while pre-aggregation is off for the client (`filterStable:
-   * false`, the default or forced value for several clients, or a non-empty
-   * `skipSources`): such a client gives up nothing by leaving the upstream
+   * false`, the default or forced value for several clients, a non-empty
+   * `skipSources`, or one Selection as both `filterBy` and `havingBy`): such a client gives up nothing by leaving the upstream
    * path, and a clause change plus a Param change made in the same tick then
    * issue one query instead of two. A client that can still pre-aggregate
    * always keeps the upstream path, whatever this option says. The decision

@@ -282,11 +282,10 @@ describe('a coalesced data client (filterStable: false)', () => {
   });
 });
 
-describe('stale pre-aggregation views', () => {
+describe('batches and pre-aggregated views', () => {
   // Scenario: the pre-aggregator caches a view for the `sport` clause source
   // (built while no `name` clause existed). A combined update then changes
-  // BOTH `name` and `sport`. Emitting it with the `sport` clause active would
-  // reuse that cached view and ignore the new `name` clause.
+  // BOTH `name` and `sport`, so that view no longer fits.
   const sport: ClauseSource = {};
   const name: ClauseSource = {};
   const sportClause = (value: string) => clausePoint(column('sport'), value, { source: sport });
@@ -308,7 +307,7 @@ describe('stale pre-aggregation views', () => {
     expect(totals.queries().at(-1)).toContain('preagg_');
   }
 
-  test('control: emitting a combined update with a real active clause is stale', async () => {
+  test('control: Mosaic rebuilds the view when a clause other than the active one changed', async () => {
     const $where = Selection.intersect();
     const totals = connectTotals($where);
     await primeSportView($where, totals);
@@ -322,9 +321,11 @@ describe('stale pre-aggregation views', () => {
     $where._resolved = emitted;
     Param.prototype.update.call($where, emitted);
 
-    await settle(150);
-    // Correct answer is 1 (Ada swims); the reused view ignores `name`.
-    expect(lastTotal(totals)).toBe(4);
+    // Ada swims. Before Mosaic 0.37 the old view was reused and answered 4.
+    await waitFor(() => {
+      expect(lastTotal(totals)).toBe(1);
+    });
+    expect(totals.queries().at(-1)).toContain('preagg_');
   });
 
   test('a SelectionBatch emission takes the standard query path', async () => {

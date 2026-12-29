@@ -67,6 +67,14 @@ interface PendingCall<TInputs extends object> extends RequestOrigin<TInputs> {
   tableQuery: MosaicQuery | null;
 }
 
+/** A main query this client built. */
+interface BuiltQuery<TInputs extends object> {
+  sql: string;
+  ctx: QueryContext<TInputs>;
+  /** Whether the client had a pre-aggregation entry at the time. */
+  hadEntry: boolean;
+}
+
 /** Builds the coordinator's query on the table of a selection update. */
 type TableQueryBuilder = () => MosaicQuery;
 
@@ -177,7 +185,12 @@ export abstract class BaseDataClient<
    * `queryPending`. The coordinator submits a query in the same synchronous
    * run that builds it, so a build is dropped a microtask later.
    */
-  #lastBuilt: { sql: string; inputs: TInputs; hadEntry: boolean } | null = null;
+  #lastBuilt: BuiltQuery<TInputs> | null = null;
+  /**
+   * True from the start of a `requestQuery()` until it builds its query. Tells
+   * that build apart from the optimizer reading the query (see `#materialize`).
+   */
+  #requesting = false;
   /**
    * The client's pre-aggregation entry at the last coalesced trigger. Its
    * table was built from the inputs and Params before that trigger, so its
@@ -208,6 +221,11 @@ export abstract class BaseDataClient<
        * such as bin extents. Deferred while the client is disabled.
        */
       prepare?: () => Promise<void>;
+      /**
+       * `false` keeps Mosaic from pre-aggregating this client. Unlike
+       * `filterStable: false`, `filterBy` stays on the coordinator's own path.
+       */
+      preaggregate?: boolean;
     },
   ) {
     this.options = options;
@@ -233,8 +251,11 @@ export abstract class BaseDataClient<
     // A non-empty `skipSources` forces pre-aggregation off: the optimizer
     // re-applies the active clause independent of the `query` callback
     // (upstream `PreAggregator`), so a skipped active clause would otherwise
-    // leak back into the materialized-view query.
-    const filterStable = this.#skipping() ? false : (options.filterStable ?? true);
+    // leak back into the materialized-view query. A Selection routed to both
+    // WHERE and HAVING does too: the view would keep the HAVING predicate it
+    // was built with.
+    const sharedHaving = this.#havingBy !== undefined && this.#havingBy === this.#filterBy;
+    const filterStable = this.#skipping() || sharedHaving ? false : (options.filterStable ?? true);
     this.#coalesceFilterBy =
       this.#filterBy !== undefined && !filterStable && options.coalesceFilterBy !== false;
 
@@ -246,7 +267,7 @@ export abstract class BaseDataClient<
       // re-queries instead.
       selection: this.#coalesceFilterBy ? undefined : this.#filterBy,
       enabled: options.enabled ?? true,
-      filterStable,
+      filterStable: hooks?.preaggregate === false ? false : filterStable,
       // makeClient connects (and may initialize) synchronously inside this
       // constructor; defer the hook one microtask so it runs against a fully
       // constructed subclass. The coordinator awaits the returned promise
@@ -268,7 +289,7 @@ export abstract class BaseDataClient<
       // passes undefined when the active clause cross-filters this client.
       // On selection-driven updates the coordinator computes the predicate
       // from `#filterBy` — already skip-projected — so it is used as-is.
-      query: (filter: FilterExpr | null | undefined) => this.#materialize(this.#whereFor(filter)),
+      query: (filter: FilterExpr | null | undefined) => this.#materialize(filter),
       queryPending: () => {
         if (this.#destroyed) {
           return;
@@ -334,6 +355,19 @@ export abstract class BaseDataClient<
         } as Partial<TState>);
       },
     });
+
+    // `makeClient` first requests a query a microtask from now, after `prepare`.
+    const requestQuery = this.#client.requestQuery.bind(this.#client);
+    this.#client.requestQuery = (explicit) => {
+      // An explicit query is sent as is: no build, and none before it, is its own.
+      this.#requesting = !explicit;
+      this.#lastBuilt = null;
+      try {
+        return requestQuery(explicit);
+      } finally {
+        this.#requesting = false;
+      }
+    };
 
     // Coordinator-level observers only see the MosaicClient; the getter
     // always reads the latest `meta`, so `setMeta` needs no re-mirroring.
@@ -594,8 +628,10 @@ export abstract class BaseDataClient<
   }
 
   /**
-   * Hook invoked after the main query is materialized (rows clients issue
-   * their side-channel count query here).
+   * Hook invoked when the coordinator submits a main query this client built,
+   * and on an empty round. Rows clients issue their side-channel count query
+   * here. Not invoked for queries built only to be analyzed, for custom queries,
+   * or for updates answered from a pre-aggregated table.
    */
   protected afterQueryBuilt(_ctx: QueryContext<TInputs>): void {}
 
@@ -760,16 +796,6 @@ export abstract class BaseDataClient<
   }
 
   /**
-   * The WHERE predicate for a query the coordinator asked this client to
-   * build. Upstream passes the predicate it resolved (`undefined` when the
-   * active clause cross-filters this client). Upstream's `MosaicClient.query`
-   * also admits `null`; it is treated like `undefined`.
-   */
-  #whereFor(filter: FilterExpr | null | undefined): FilterExpr {
-    return filter ?? this.#currentWhere();
-  }
-
-  /**
    * Resolve the WHERE predicate for a client-initiated query. `noSkip`
    * bypasses the active-clause short-circuit (which exists to elide
    * redundant selection updates) while still excluding this client's own
@@ -779,8 +805,28 @@ export abstract class BaseDataClient<
     return this.#filterBy?.predicate(this.#client, true) ?? [];
   }
 
-  #materialize(where: FilterExpr): MosaicQuery | string | null {
-    const ctx = this.createContext(where);
+  /**
+   * Build the main query upstream asked for. It passes the filter it resolved,
+   * or none (`undefined`; `null` is treated alike) in two cases:
+   *
+   * - `requestQuery()` while the active clause cross-filters this client, so
+   *   the predicate short-circuits. The query still needs the other clauses.
+   * - The pre-aggregation optimizer reading the query without its filter, to
+   *   see where the filter applies. Filters added here would look like part of
+   *   the query, and the optimizer would give up on the client. This query is
+   *   never submitted.
+   */
+  #materialize(filter: FilterExpr | null | undefined): MosaicQuery | string | null {
+    const requested = this.#requesting;
+    this.#requesting = false;
+    const filtered = filter !== undefined && filter !== null;
+    if (!filtered && !requested) {
+      const unfiltered = this.buildQuery(this.createContext([]));
+      return unfiltered === null || typeof unfiltered === 'string'
+        ? unfiltered
+        : freezeQueryParams(unfiltered);
+    }
+    const ctx = this.createContext(filtered ? filter : this.#currentWhere());
     const query = this.#buildTracked(ctx);
     if (query === null) {
       // No query issued this round: `lastQuery` is explicitly `null` rather
@@ -802,9 +848,11 @@ export abstract class BaseDataClient<
       return null;
     }
     const sql = String(query);
+    // The optimizer also passes filters to analyze the query, so nothing else
+    // happens until the coordinator submits this one (see `#onPending`).
     const built = {
       sql,
-      inputs: this.inputs,
+      ctx,
       hadEntry: this.#preaggregationEntry() !== undefined,
     };
     this.#lastBuilt = built;
@@ -813,11 +861,6 @@ export abstract class BaseDataClient<
         this.#lastBuilt = null;
       }
     });
-    this.patchState({
-      inputs: this.inputs,
-      lastQuery: sql,
-    } as Partial<TState>);
-    this.afterQueryBuilt(ctx);
     if (typeof query === 'string') {
       return query;
     }
@@ -914,7 +957,10 @@ export abstract class BaseDataClient<
     let update: TableUpdate<TInputs> | null = null;
     if (built !== null) {
       this.#tableUpdate = null;
-      origin = { id: this.#nextRequestId(), sql: built.sql, inputs: built.inputs };
+      const { sql, ctx } = built;
+      origin = { id: this.#nextRequestId(), sql, inputs: ctx.inputs };
+      this.patchState({ inputs: ctx.inputs, lastQuery: sql } as Partial<TState>);
+      this.afterQueryBuilt(ctx);
     } else {
       if (this.#tableUpdate === null || this.#tableUpdate.reading) {
         this.#tableUpdate = this.#startTableUpdate();
@@ -1052,7 +1098,7 @@ export abstract class BaseDataClient<
    * pre-aggregation optimizer also builds the client's query, to analyze it,
    * exactly when it holds no entry for the client, and then creates one.
    */
-  #takeSubmittedBuild(): { sql: string; inputs: TInputs } | null {
+  #takeSubmittedBuild(): BuiltQuery<TInputs> | null {
     const built = this.#lastBuilt;
     this.#lastBuilt = null;
     if (built === null) {
@@ -1120,11 +1166,12 @@ export abstract class BaseDataClient<
   }
 
   /**
-   * The HAVING predicate, read like upstream `selection.predicate(client)`
-   * (active-clause short-circuit and cross-filter self-exclusion kept).
+   * The HAVING predicate, without this client's own clauses in cross-filtering
+   * contexts. Like `#currentWhere`, it does not short-circuit when one of them
+   * is active: the query still needs the other clauses.
    */
   #resolveHaving(): FilterExpr {
-    return this.#havingBy?.predicate(this.#client) ?? [];
+    return this.#havingBy?.predicate(this.#client, true) ?? [];
   }
 
   #wireParams(): void {

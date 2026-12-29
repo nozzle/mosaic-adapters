@@ -88,24 +88,25 @@ describe('star exclusion', () => {
 
   // `star()` renders an excluded `*` as the bare wildcard, which DuckDB
   // rejects. The docs point to `columns()` for a column with that name.
-  test('columns() leaves out a column named "*", without pre-aggregation', async () => {
+  test('columns() leaves out a column named "*"', async () => {
     await db.coordinator.exec('CREATE TABLE starred AS SELECT 1 AS "*", 2 AS b');
     expect(String(star(null, { exclude: ['*'] }))).toBe('* EXCLUDE (*)');
 
     const named = Query.from('starred').select(columns(lambda('c', (c) => neq(c, literal('*')))));
     expect(await rows(named)).toEqual([{ b: 2 }]);
 
-    const preaggregate = (source: SelectQuery) => {
-      const selection = Selection.crossfilter();
-      const client = new QueryClient(selection, (filter) =>
-        Query.from(source).select({ n: count() }).where(filter),
-      );
-      const clause = clausePoint('b', 2, { source: {} });
-      return db.coordinator.preaggregator.request(client, selection, clause);
-    };
-    // Lineage reads "b" through a star, but not through the lambda.
-    expect(preaggregate(Query.from('starred').select(star()))).not.toBeNull();
-    expect(preaggregate(named)).toBeNull();
+    // A client that filters outside of it can be pre-aggregated.
+    const selection = Selection.crossfilter();
+    const client = new QueryClient(selection, (filter) =>
+      Query.from(named).select({ n: count() }).where(filter),
+    );
+    const clause = clausePoint('b', 2, { source: {} });
+    const info = db.coordinator.preaggregator.request(client, selection, clause);
+    if (info === null || !('create' in info)) {
+      throw new Error(`expected pre-aggregation info, received ${String(info)}`);
+    }
+    await info.result;
+    expect(await rows(info.query(clause))).toEqual([{ n: 1 }]);
   });
 
   test.each([
@@ -152,7 +153,7 @@ describe('star exclusion', () => {
     expect(direct.length).toBeGreaterThan(0);
   });
 
-  test('an excluded column does not resolve through the star', async () => {
+  test('filtering on an excluded column from outside fails, pre-aggregated or not', async () => {
     const selection = Selection.crossfilter();
     const clause = clausePoint('sport', 'swim', { source: {} });
     const client = new QueryClient(selection, (filter) =>
@@ -162,19 +163,11 @@ describe('star exclusion', () => {
         .where(filter),
     );
 
-    // "sport" is excluded, so lineage cannot read it from the star and the
-    // pre-aggregator appends it to the subquery's SELECT list instead.
     const info = db.coordinator.preaggregator.request(client, selection, clause);
     if (info === null || !('create' in info)) {
       throw new Error(`expected pre-aggregation info, received ${String(info)}`);
     }
-    expect(String(info.create)).toContain('SELECT * EXCLUDE ("sport"), "sport" FROM "athletes"');
-    await info.result;
-
-    // The optimized query answers, while the same query on the standard path
-    // cannot bind the excluded column.
-    const optimized = await rows(Query.from(info.query(clause)).select('*'));
-    expect(optimized.length).toBeGreaterThan(0);
+    await expect(info.result).rejects.toThrow(/Binder Error/);
     await expect(rows(client.query(clause.predicate ?? []))).rejects.toThrow(/Binder Error/);
   });
 });
@@ -270,9 +263,9 @@ describe('upstream gaps', () => {
     expect(String(and())).toBe('');
   });
 
-  test('the sql tag is not typed for string parts built at runtime', () => {
+  // Closed in Mosaic 0.37: `sqlFromParts` only adds its argument checks.
+  test('the sql tag accepts string parts built at runtime', () => {
     const parts = ['TRUE'];
-    // @ts-expect-error a plain string array is not a TemplateStringsArray
     expect(String(sql(parts))).toBe('TRUE');
   });
 });

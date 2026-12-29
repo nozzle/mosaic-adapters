@@ -30,7 +30,7 @@ The factory is held by **latest-ref** (React-Query `queryFn` style): a new funct
 Exactly five things trigger a query:
 
 1. **Inputs change** — `setInputs(patch)` merge-patches and value-diffs; a value-equal patch is a no-op, a changed patch issues exactly one query.
-2. **Selection updates** — `filterBy` via the native coordinator wiring (or, when the client cannot pre-aggregate, the client's own wiring — see [one query per action](#one-query-per-action)); `havingBy` via the client's own wiring. Passing the same Selection as both routes its predicate into both WHERE and HAVING on a single re-query per activation (rarely what you want; prefer a separate Selection for aggregate predicates).
+2. **Selection updates** — `filterBy` via the native coordinator wiring (or, when the client cannot pre-aggregate, the client's own wiring — see [one query per action](#one-query-per-action)); `havingBy` via the client's own wiring. Passing the same Selection as both routes its predicate into both WHERE and HAVING on a single re-query per activation (rarely what you want; prefer a separate Selection for aggregate predicates), and forces `filterStable: false`, because Mosaic cannot pre-aggregate a filter used in HAVING.
 3. **Param change** — every Param in `params` re-queries the client on its `'value'` event (upstream never does this automatically).
 4. **`refetch()`** — force a query with current state. It queries immediately and also resets query-derived memos (the rows client re-issues its `rowCount: 'query'` COUNT), because the underlying data may have changed. Use it after replacing the data.
 5. **`invalidate()`** — the query itself changed: re-query with the current factory, inputs and filters. Call it after `setQuery(...)` with a recompiled factory. Unlike `refetch()`, it is coalesced like an inputs change (an `invalidate()` in the same tick as a `setInputs` issues one query) and keeps query-derived memos, which already key on the SQL they derive from (a recompiled query whose COUNT SQL changed re-counts on its own). While the client is disabled, the re-query runs once it is enabled. In React, the hooks' [`queryKey`](../react/hooks.md#re-querying-a-compiled-query-querykey) option calls it for you.
@@ -41,7 +41,7 @@ The input-driven triggers (`setInputs`, Param and `havingBy` `'value'` events, a
 
 A single user action often writes a Selection clause **and** Params — a date-range brush that sets a range filter plus `$from`/`$to` Params a query interpolates. How many queries that sends depends on which path the client's `filterBy` takes.
 
-**Clients that cannot pre-aggregate** — `filterStable: false` (the default or forced value for the facet, sparkline, rollup and pivot clients) or a non-empty [`skipSources`](#per-widget-filter-scoping) — re-query `filterBy` changes through the same coalesced batch as Params, `havingBy` and `setInputs`. A clause and a Param written in the same tick, in either order, build **one** query carrying both. One smaller difference from upstream comes with it: a `filterBy` change while the client is still initializing (its `prepare` step pending) is answered by the initial query alone instead of a second query after it. Every batch is issued through upstream `Coordinator.requestQuery`, which leaves pre-aggregating siblings and their materialized tables alone. The trade-off is one animation frame of latency on brush-driven re-queries in a visible tab, where upstream queries synchronously. Opt a client back into upstream's immediate path with `coalesceFilterBy: false`:
+**Clients that cannot pre-aggregate** — `filterStable: false` (the default or forced value for the facet, sparkline, rollup and pivot clients), a non-empty [`skipSources`](#per-widget-filter-scoping), or one Selection passed as both `filterBy` and `havingBy` — re-query `filterBy` changes through the same coalesced batch as Params, `havingBy` and `setInputs`. A clause and a Param written in the same tick, in either order, build **one** query carrying both. One smaller difference from upstream comes with it: a `filterBy` change while the client is still initializing (its `prepare` step pending) is answered by the initial query alone instead of a second query after it. Every batch is issued through upstream `Coordinator.requestQuery`, which leaves pre-aggregating siblings and their materialized tables alone. The trade-off is one animation frame of latency on brush-driven re-queries in a visible tab, where upstream queries synchronously. Opt a client back into upstream's immediate path with `coalesceFilterBy: false`:
 
 ```ts
 const sparkline = createSparklineClient({
@@ -54,7 +54,7 @@ const sparkline = createSparklineClient({
 });
 ```
 
-**Clients that can pre-aggregate** — `filterStable` left on (the default for rows, values and histogram clients) and no `skipSources` — keep upstream `Coordinator.updateSelection` unchanged: it is what feeds Mosaic's pre-aggregation optimizer, so `coalesceFilterBy` has no effect on them. This follows the client's own `filterStable` / `skipSources`, not the coordinator: disabling pre-aggregation on the coordinator does not move a `filterStable: true` client onto the coalesced path. Selection changes re-query immediately there, while Param changes re-query one batch later, so the write order matters. (While one of the client's selection updates is in flight, the coordinator holds further ones back and then queries only the newest value; see [the current-request guarantee](#the-current-request-guarantee).)
+**Clients that can pre-aggregate** — `filterStable` left on (the default for rows, values and histogram clients), no `skipSources`, and not one Selection for both `filterBy` and `havingBy` — keep upstream `Coordinator.updateSelection` unchanged: it is what feeds Mosaic's pre-aggregation optimizer, so `coalesceFilterBy` has no effect on them. This follows the client's own `filterStable` / `skipSources`, not the coordinator: disabling pre-aggregation on the coordinator does not move a `filterStable: true` client onto the coalesced path. Selection changes re-query immediately there, while Param changes re-query one batch later, so the write order matters. (While one of the client's selection updates is in flight, the coordinator holds further ones back and then queries only the newest value; see [the current-request guarantee](#the-current-request-guarantee).)
 
 - **Write the Params first, then the clause.** The clause's immediate query is built after the Params changed, so it already reads their new values. When that query is the client's ordinary query, the Param's batched re-query produces the identical SQL, and the coordinator's query cache (on by default) answers it without a second database round trip.
 - Clause first, then Params, sends **two** different queries: the clause's query with the old Param values, then the Param's re-query with the new ones. The screen ends up correct, but the database runs both.
@@ -81,16 +81,11 @@ Writing Params first is harmless on coalesced clients, so it is the safe default
 
 Every trigger supersedes whatever main query was still in flight. Only the response to the **most recent** request writes `status`/data to the store; a response for an older request — whether it succeeds or fails — is dropped. (The coordinator delivers a client's results and errors in the order it issued the requests, so a failed newest request shows once the older ones have answered.) So while filter A's query is still running and filter B's query is issued, the store stays `'pending'` until B answers, rather than briefly reporting `'success'` with A's rows against B's `inputs`. A build that yields no query (`buildQuery` returns `null`) counts as the current request too: its empty payload is final and any late result is discarded. Nothing is cancelled at the connector — the older query still runs to completion in the database — the guarantee is about what the store advertises.
 
+Two kinds of Selection are not pre-aggregated correctly by Mosaic itself (seen in 0.37.0, with or without this library): `Selection.union()`, and any Selection created with `empty: true`. An update can return too few rows until the client re-queries. Pass `filterStable: false` on clients filtered by one.
+
 Clients on Mosaic's own selection path (those that can pre-aggregate, and those with `coalesceFilterBy: false`) follow its pacing under rapid selection changes. The coordinator keeps one selection update in flight per client (its `maxPendingUpdates` option, default `1`) and remembers only that a newer value is waiting. The client is not told about the waiting value, so while you drag a brush the store can show the answer for the value that was queried, then go back to `'pending'` for the newest one. It ends on the newest value.
 
 When the coordinator answers a selection update from a pre-aggregated table, the store is `'pending'` from the start of the update, while the table builds. If the build or the query on the table fails, the coordinator rebuilds a table the server has dropped, or issues the client's own query for the same update. The store stays `'pending'` until one of them answers, and only a failure of the client's own query sets `error`.
-
-One upstream limitation applies here (seen in Mosaic 0.36.0, with or without this library). Mosaic keeps a client's table until it sees another clause source become active, and the table holds the other filters as they were when it was built. Two sequences hide a change of the other filters from it, so the next answer can be wrong until another source changes the Selection or the client re-queries:
-
-- a plain `selection.reset()`, followed by a change from the same source as before;
-- changes from source A, then B, then A again while the first one is still being answered. The coordinator holds B back and then sees only A.
-
-Write such changes in one [`filterSet.batch()` or `topology.batch()`](./filter-set.md#several-writes-as-one-update-batch-opt-in): a batched update makes Mosaic drop the table. Setting `filterStable: false` on the client avoids it altogether.
 
 The guarantee also holds for a query that interpolates a live Param (``sql`… ${param}` `` anywhere in the query, or `column(param)`), which would otherwise re-render with the Param's newest value each time it is stringified. The client freezes each request at the Param values it was built with: the SQL sent to the database (on its own or merged by query consolidation), the SQL its result is cached under, `lastQuery`, and a failed request's `QueryError.sql` all keep the build-time text. A Param change can therefore never make an older request's failure or cancellation count as the newer request's. Your own query object is not modified and keeps rendering live.
 
@@ -102,8 +97,8 @@ Every client exposes a `@tanstack/store` `Store`. The base shape:
 {
   status: 'idle' | 'pending' | 'success' | 'error',
   error: Error | null,
-  inputs: TInputs,          // inputs the last *built* main query was built from — never a source of truth
-  lastQuery: string | null, // SQL of the last *built* main query (observability)
+  inputs: TInputs,          // inputs of the last *issued* main query — never a source of truth
+  lastQuery: string | null, // SQL of the last *issued* main query (observability)
   settled: { inputs: TInputs; query: string | null } | null, // what the payload on screen answers
 }
 ```
@@ -114,7 +109,7 @@ When you call `coordinator.query()` yourself, read its result (an Arrow table, o
 
 ### Built vs settled
 
-`inputs` and `lastQuery` are written when a query is **built**, so while a re-query is pending they already describe the new request — but the payload in the store is still the previous response (the store keeps the old rows until the new ones arrive). `settled` is the provenance of that payload: the `inputs` and SQL of the request whose response (or empty round) produced it.
+`inputs` and `lastQuery` are written when a query is **issued**, so while a re-query is pending they already describe the new request — but the payload in the store is still the previous response (the store keeps the old rows until the new ones arrive). `settled` is the provenance of that payload: the `inputs` and SQL of the request whose response (or empty round) produced it.
 
 - `settled` is `null` until the first successful response or empty round.
 - It moves only when the current request succeeds. A failed, cancelled or superseded request leaves it — and the payload — untouched.
@@ -128,12 +123,12 @@ const { status, settled, lastQuery } = client.store.state;
 // Never loaded yet (vs. loaded but empty, which has `settled !== null`).
 const isInitialLoading = status === 'pending' && settled === null;
 
-// The payload answers an older query than the last one built
+// The payload answers an older query than the last one issued
 // (a re-query is pending, or it failed and the old rows are still shown).
 const isStale = settled !== null && settled.query !== lastQuery;
 ```
 
-**Pre-aggregation caveat.** A response the client did not build the SQL for has `settled.query === null` — notably selection updates answered by the coordinator's pre-aggregation path, which queries a materialized view instead of the client's query (the first such update, which creates the view, included; if a pre-aggregated query fails and upstream retries with the client's own query, that response carries its SQL again, as does an update with no active clause, such as after `Selection.reset()`, which upstream answers with the client's own query). The optimizer also builds the client's query to analyze it, which moves `lastQuery` without issuing it. When pre-aggregation can apply (a `filterBy` Selection, `filterStable` left on, and the coordinator's pre-aggregation enabled), guard the stale check with `settled.query !== null`, or compare `settled.inputs` instead when only inputs matter.
+**Pre-aggregation caveat.** A response the client did not build the SQL for has `settled.query === null` — notably selection updates answered by the coordinator's pre-aggregation path, which queries a materialized view instead of the client's query (the first such update, which creates the view, included; if a pre-aggregated query fails and upstream retries with the client's own query, that response carries its SQL again, as does an update with no active clause, such as after `Selection.reset()`, which upstream answers with the client's own query). `lastQuery` then still holds the last query the client itself issued. When pre-aggregation can apply (a `filterBy` Selection, `filterStable` left on, and the coordinator's pre-aggregation enabled), guard the stale check with `settled.query !== null`, or compare `settled.inputs` instead when only inputs matter.
 
 ### Query errors and cancellation
 
