@@ -1,59 +1,16 @@
 /**
- * Temporary helpers for gaps in `@uwdata/mosaic-sql`.
+ * Temporary helper for a gap in `@uwdata/mosaic-sql`.
  *
- * Each helper covers one thing mosaic-sql's public API does not offer.
- * Without them, callers cast types or special-case empty conjunctions.
- * `tests/sql-helpers.test.ts` pins the SQL each one renders, so a mosaic-sql
+ * It covers something mosaic-sql's public API does not offer. Without it,
+ * callers special-case empty conjunctions.
+ * `tests/sql-helpers.test.ts` pins the SQL it renders, so a mosaic-sql
  * upgrade that changes it fails loudly there instead of in an app.
  *
- * TEMPORARY: each helper is removed once mosaic-sql ships the equivalent.
- * Keep these minimal; don't grow them into a SQL layer.
+ * TEMPORARY: it is removed once mosaic-sql ships the equivalent.
+ * Keep this file minimal; don't grow it into a SQL layer.
  */
-import { and, literal, sql } from '@uwdata/mosaic-sql';
-import type { ExprNode, ExprVarArgs, FragmentNode } from '@uwdata/mosaic-sql';
-
-/** A value interpolated by mosaic-sql's `sql` tag (and {@link sqlFromParts}). */
-export type SqlTemplateValue = Parameters<typeof sql>[1];
-
-/**
- * mosaic-sql's `sql` template tag, callable with parts built at runtime:
- * `strings` holds the literal SQL between the values, so it needs exactly one
- * more entry than `values`. Values are interpolated exactly as the tag does:
- * nodes and params stay structured; numbers, booleans and dates become SQL
- * literals; and **strings are spliced in as raw SQL**, unquoted and unescaped.
- * Wrap string data in `literal(value)` to get a quoted SQL string, otherwise
- * `"O'Reilly"` renders as invalid (or injectable) SQL.
- *
- * TEMPORARY: since Mosaic 0.37 `sql` accepts such parts itself, as
- * `sql(strings, ...values)`. This wrapper only adds the argument checks.
- *
- * @example
- * ```ts
- * sqlFromParts(['coalesce(', ', ', ')'], column('a'), 0);
- * // coalesce("a", 0)
- * sqlFromParts(['name = ', ''], literal("O'Reilly"));
- * // name = 'O''Reilly'
- * ```
- */
-export function sqlFromParts(
-  strings: ReadonlyArray<string>,
-  ...values: Array<SqlTemplateValue>
-): FragmentNode {
-  if (strings.length !== values.length + 1) {
-    throw new RangeError(
-      `[sqlFromParts] Expected ${values.length + 1} string parts for ` +
-        `${values.length} values, received ${strings.length}.`,
-    );
-  }
-  for (const part of strings) {
-    if (typeof part !== 'string') {
-      throw new TypeError('[sqlFromParts] Every string part must be a string.');
-    }
-  }
-  const parts = [...strings];
-  const template: TemplateStringsArray = Object.assign(parts, { raw: parts.slice() });
-  return sql(template, ...values);
-}
+import { and, literal } from '@uwdata/mosaic-sql';
+import type { ExprNode, ExprVarArgs } from '@uwdata/mosaic-sql';
 
 /**
  * mosaic-sql's `and()`, except that a conjunction with no clauses renders

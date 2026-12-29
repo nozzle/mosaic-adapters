@@ -1,39 +1,14 @@
 # mosaic-sql helpers (temporary)
 
-`@uwdata/mosaic-sql`'s public API is missing a few query-building pieces. Without them, apps cast types or special-case empty conjunctions. `@nozzleio/mosaic-core` (and `@nozzleio/react-mosaic`, which re-exports it) ships small typed helpers for these gaps instead.
+`@uwdata/mosaic-sql` renders a conjunction with no clauses as an empty string, so apps have to special-case it. `@nozzleio/mosaic-core` (and `@nozzleio/react-mosaic`, which re-exports it) ships a small typed helper for that gap.
 
-**These helpers are temporary.** Each one is removed once mosaic-sql ships the equivalent. The package's tests pin the exact SQL each one renders, so a mosaic-sql upgrade that changes the result fails the tests instead of breaking your queries.
+**It is temporary**, and is removed once mosaic-sql ships the equivalent. The package's tests pin the exact SQL it renders, so a mosaic-sql upgrade that changes the result fails the tests instead of breaking your queries.
 
-| Helper                             | Gap it covers                                   | Renders                                 |
-| ---------------------------------- | ----------------------------------------------- | --------------------------------------- |
-| `sqlFromParts(strings, ...values)` | None since Mosaic 0.37: call `sql(parts, ...)`  | Same as the `sql` tag                   |
-| `andOrTrue(...clauses)`            | `and()` with no clauses renders an empty string | `TRUE` when empty, otherwise like `and` |
+| Helper                  | Gap it covers                                   | Renders                                 |
+| ----------------------- | ----------------------------------------------- | --------------------------------------- |
+| `andOrTrue(...clauses)` | `and()` with no clauses renders an empty string | `TRUE` when empty, otherwise like `and` |
 
-For `* EXCLUDE`, a recursive CTE or a schema-qualified table, [use mosaic-sql directly](#using-mosaic-sql-directly).
-
-## `sqlFromParts`
-
-```ts
-const columns = ['a', 'b', 'c'];
-const parts = ['greatest(', ...columns.slice(1).map(() => ', '), ')'];
-sqlFromParts(parts, ...columns.map((name) => column(name)));
-// greatest("a", "b", "c")
-```
-
-This is the `sql` tag, typed for parts built at runtime. `strings` needs exactly one more entry than `values`. Otherwise it throws a `RangeError`. The value type is exported as `SqlTemplateValue`.
-
-Values are interpolated exactly as the tag does it:
-
-- Nodes (`column(…)`, `literal(…)`, other expressions) and params stay structured.
-- Numbers, booleans and dates become SQL literals.
-- **Strings are spliced in as raw SQL**, unquoted and unescaped. Never pass user or data strings directly: wrap them in `literal(value)` to get a quoted, escaped SQL string.
-
-```ts
-import { literal } from '@uwdata/mosaic-sql';
-
-sqlFromParts(['name = ', ''], "O'Reilly"); // name = O'Reilly (raw SQL, invalid here)
-sqlFromParts(['name = ', ''], literal("O'Reilly")); // name = 'O''Reilly'
-```
+For SQL parts built at runtime, `* EXCLUDE`, a recursive CTE or a schema-qualified table, [use mosaic-sql directly](#using-mosaic-sql-directly).
 
 ## `andOrTrue`
 
@@ -50,6 +25,22 @@ mosaic-sql's `and()` with no clauses renders `''`. `query.where()` skips empty p
 ## Using mosaic-sql directly
 
 mosaic-sql covers these itself, so this package has no helper for them.
+
+### SQL parts built at runtime
+
+Call `sql` as a function, with an array of strings and the values that go between them:
+
+```ts
+import { column, sql } from '@uwdata/mosaic-sql';
+
+const columns = ['a', 'b', 'c'];
+const parts = ['greatest(', ...columns.slice(1).map(() => ', '), ')'];
+sql(parts, ...columns.map((name) => column(name)));
+// greatest("a", "b", "c")
+```
+
+- `parts` needs exactly one more entry than there are values. `sql` does not check this: a missing part can render as `undefined`, and extra parts are dropped.
+- Strings are spliced in as raw SQL, unquoted and unescaped. Never pass user or data strings directly: wrap them in `literal(value)`.
 
 ### Excluding columns
 

@@ -1,17 +1,16 @@
 /**
- * The mosaic-sql gap helpers (`sqlFromParts`, `andOrTrue`). The tests pin the
- * exact SQL a helper renders, so a mosaic-sql upgrade that changes it fails
- * here. The "upstream gaps" block pins the mosaic-sql behaviour each helper
- * exists for; a failure there is the cue to remove the helper.
+ * The mosaic-sql gap helper (`andOrTrue`). The tests pin the exact SQL it
+ * renders, so a mosaic-sql upgrade that changes it fails here. The "upstream
+ * gaps" block pins the mosaic-sql behaviour it exists for; a failure there is
+ * the cue to remove the helper.
  *
- * The "star exclusion" block covers what our clients and docs rely on from
- * mosaic-sql's own `star(null, { exclude })`.
+ * The "star exclusion" and "sql with parts built at runtime" blocks cover what
+ * our clients and docs rely on from mosaic-sql itself.
  */
 import { createAthletesDb } from '@nozzleio/test-support/duckdb';
 import type { TestDb } from '@nozzleio/test-support/duckdb';
 import { MosaicClient, Param, Selection, clausePoint } from '@uwdata/mosaic-core';
 import {
-  FragmentNode,
   Query,
   and,
   asc,
@@ -29,10 +28,9 @@ import {
   star,
 } from '@uwdata/mosaic-sql';
 import type { ExprNode, FilterExpr, SelectQuery } from '@uwdata/mosaic-sql';
-import { beforeEach, describe, expect, expectTypeOf, test } from 'vitest';
+import { beforeEach, describe, expect, test } from 'vitest';
 
-import { andOrTrue, sqlFromParts, toResultRows } from '../src/index';
-import type { SqlTemplateValue } from '../src/index';
+import { andOrTrue, toResultRows } from '../src/index';
 
 let db: TestDb;
 
@@ -172,59 +170,28 @@ describe('star exclusion', () => {
   });
 });
 
-describe('sqlFromParts', () => {
-  test('matches the sql tag for the same parts', () => {
-    const fromParts = sqlFromParts(['coalesce(', ', ', ')'], column('a'), 0);
+// The docs point to calling `sql` directly for parts built at runtime.
+describe('sql with parts built at runtime', () => {
+  test('renders like the tag', () => {
+    const names = ['id', 'weight'];
+    const parts = ['greatest(', ...names.slice(1).map(() => ', '), ')'];
+    const fragment = sql(parts, ...names.map((name) => column(name)));
 
-    expect(fromParts).toBeInstanceOf(FragmentNode);
-    expect(String(fromParts)).toBe('coalesce("a", 0)');
-    expect(String(fromParts)).toBe(String(sql`coalesce(${column('a')}, ${0})`));
+    expect(String(fragment)).toBe('greatest("id", "weight")');
+    expect(String(sql(['name = ', ''], literal("O'Reilly")))).toBe("name = 'O''Reilly'");
   });
 
-  test('accepts parts built at runtime', () => {
-    const columns = ['a', 'b', 'c'];
-    const parts = ['greatest(', ...columns.slice(1).map(() => ', '), ')'];
-
-    expect(String(sqlFromParts(parts, ...columns.map((name) => column(name))))).toBe(
-      'greatest("a", "b", "c")',
-    );
-    expect(String(sqlFromParts(['TRUE']))).toBe('TRUE');
-  });
-
-  test('keeps params structured and renders literals like the tag', () => {
+  test('keeps params live', () => {
     const param = Param.value(5);
-    const fragment = sqlFromParts(['x > ', ' AND y = ', ''], param, 'raw_sql');
-
-    expect(String(fragment)).toBe('x > 5 AND y = raw_sql');
+    const fragment = sql(['x > ', ''], param);
     param.update(7);
-    expect(String(fragment)).toBe('x > 7 AND y = raw_sql');
-    expect(String(sqlFromParts(['', ''], new Date(Date.UTC(2026, 0, 2))))).toBe(
-      "DATE '2026-01-02'",
-    );
+    expect(String(fragment)).toBe('x > 7');
   });
 
-  test('interpolates strings as raw SQL, like the tag; literal() quotes string data', () => {
-    // Plain strings are spliced in verbatim, exactly as the `sql` tag does.
-    expect(String(sqlFromParts(['SELECT ', ''], "O'Reilly"))).toBe("SELECT O'Reilly");
-    expect(String(sqlFromParts(['SELECT ', ''], "O'Reilly"))).toBe(
-      String(sql`SELECT ${"O'Reilly"}`),
-    );
-    // Wrap string data in literal() to get a quoted, escaped SQL string.
-    expect(String(sqlFromParts(['SELECT ', ''], literal("O'Reilly")))).toBe("SELECT 'O''Reilly'");
-    // Numbers, booleans, and dates become SQL literals.
-    expect(String(sqlFromParts(['', ', ', ''], 1.5, false))).toBe('1.5, FALSE');
-  });
-
-  test('types values as the sql tag does', () => {
-    expectTypeOf<SqlTemplateValue>().toEqualTypeOf<Parameters<typeof sql>[1]>();
-    // @ts-expect-error objects are not template values
-    sqlFromParts(['', ''], { a: 1 });
-  });
-
-  test('rejects a part count that does not match the values', () => {
-    expect(() => sqlFromParts(['a', 'b'])).toThrow(RangeError);
-    expect(() => sqlFromParts(['a'], 1)).toThrow(RangeError);
-    expect(() => sqlFromParts([])).toThrow(RangeError);
+  // The changeset for removing `sqlFromParts` describes this difference.
+  test('does not check that the part count matches the values', () => {
+    expect(String(sql(['a > '], 1))).toBe('a > 1undefined');
+    expect(String(sql(['a', ' b']))).toBe('a');
   });
 });
 
@@ -255,17 +222,11 @@ describe('andOrTrue', () => {
 });
 
 /**
- * The gaps the helpers cover. When one of these fails after a mosaic-sql
- * upgrade, mosaic-sql ships the equivalent: remove the helper.
+ * The gap the helper covers. When this fails after a mosaic-sql upgrade,
+ * mosaic-sql ships the equivalent: remove the helper.
  */
 describe('upstream gaps', () => {
   test('mosaic-sql renders an empty and() as an empty string', () => {
     expect(String(and())).toBe('');
-  });
-
-  // Closed in Mosaic 0.37: `sqlFromParts` only adds its argument checks.
-  test('the sql tag accepts string parts built at runtime', () => {
-    const parts = ['TRUE'];
-    expect(String(sql(parts))).toBe('TRUE');
   });
 });
