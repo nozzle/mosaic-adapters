@@ -10,19 +10,15 @@
  * is always current — and defers the third: at {@link SelectionBatch.flush}
  * every touched Selection emits exactly once.
  *
- * **Stale pre-aggregation.** Mosaic's PreAggregator keeps one materialized view
- * per client for as long as the *active* clause source stays the same; the
- * view bakes in the values every *other* clause had when it was built. An
- * unbatched update only ever changes the active clause, so that is safe. A
- * batched emission can change several clauses at once, so emitting it with one
- * of them as the active clause could answer from a view built on the old
- * values of the others. Every batched emission therefore carries a fresh
- * *activation clause* instead: a never-seen source (so the PreAggregator drops
- * its cache) with a `null` predicate (so it cannot build a new view and falls
- * back to the standard query path). The clause list itself is untouched, and
- * the activation clause carries no `clients`, so crossfilter resolution still
- * excludes each client's own clauses — it just no longer skips the publishing
- * client outright.
+ * **Active clause.** Upstream skips a client whose own clause is the active
+ * one, because an unbatched update changes nothing else. A batched emission can
+ * change several clauses at once, so with one of them active its publisher
+ * would miss the others. Every batched emission therefore carries a fresh
+ * *activation clause* instead: a never-seen source with a `null` predicate, so
+ * the PreAggregator drops its cache and the coordinator takes the standard
+ * query path. The clause list itself is untouched, and the activation clause
+ * carries no `clients`, so crossfilter resolution still excludes each client's
+ * own clauses — it just no longer skips the publishing client outright.
  *
  * **Relays.** Plain derived Selections (compose and cascading contexts,
  * upstream `include`) are updated through the same deferred path, so each gets

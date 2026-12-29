@@ -67,8 +67,8 @@
   },
   "peerDependencies": {
     "@tanstack/react-table": "^9.0.0",
-    "@uwdata/mosaic-core": ">=0.36.0 <1",
-    "@uwdata/mosaic-sql": ">=0.36.0 <1",
+    "@uwdata/mosaic-core": ">=0.37.0 <1",
+    "@uwdata/mosaic-sql": ">=0.37.0 <1",
     "react": ">=19.2.0"
   }
 }

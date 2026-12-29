@@ -6,7 +6,7 @@
 
 | Helper                             | Gap it covers                                   | Renders                                 |
 | ---------------------------------- | ----------------------------------------------- | --------------------------------------- |
-| `sqlFromParts(strings, ...values)` | `sql` only accepts a `TemplateStringsArray`     | Same as the `sql` tag                   |
+| `sqlFromParts(strings, ...values)` | None since Mosaic 0.37: call `sql(parts, ...)`  | Same as the `sql` tag                   |
 | `andOrTrue(...clauses)`            | `and()` with no clauses renders an empty string | `TRUE` when empty, otherwise like `and` |
 
 For `* EXCLUDE`, a recursive CTE or a schema-qualified table, [use mosaic-sql directly](#using-mosaic-sql-directly).
@@ -64,9 +64,9 @@ Query.from('events').select(star(null, { exclude: ['payload', 'raw'] }));
 
 - List every excluded column in one `star(…)`. A later `select(star(…))` or `select('*')` replaces the stars from earlier `select()` calls, so the columns they excluded come back. To keep both, give one its own key: `select({ rest: star(…) })`. The key is not rendered.
 - DuckDB rejects an excluded name that is empty, repeated, or not in the FROM clause.
-- `exclude: ['*']` does not exclude a column named `*`: it renders `EXCLUDE (*)`, which DuckDB rejects. Use `select(columns(lambda('c', (c) => neq(c, literal('*')))))` instead. A client that reads through that expression uses the standard query path.
-- A client that reads columns through a `* EXCLUDE` subquery or CTE can be pre-aggregated, with the same limits as any other query (see [nested top-k](./rows-client.md#grouped-queries-and-filterstable)).
-- Do not filter on an excluded column from outside the subquery or CTE. The standard query fails with a DuckDB Binder Error, because the subquery does not output the column. The pre-aggregated query can still return rows, because Mosaic appends the active clause's column to the subquery (`SELECT * EXCLUDE ("sport"), "sport" FROM …`). Do not rely on that: the standard query runs with `filterStable: false`, when a clause on that column cannot be pre-aggregated, or when the client first queries while the clause is already active.
+- `exclude: ['*']` does not exclude a column named `*`: it renders `EXCLUDE (*)`, which DuckDB rejects. Use `select(columns(lambda('c', (c) => neq(c, literal('*')))))` instead.
+- A client that reads columns through a `* EXCLUDE` subquery or CTE can be pre-aggregated, like any other query.
+- Do not filter on an excluded column from outside the subquery or CTE. It fails with a DuckDB Binder Error, because the subquery does not output the column.
 
 ### Recursive CTEs
 

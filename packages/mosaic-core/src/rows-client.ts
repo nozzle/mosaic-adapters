@@ -68,7 +68,7 @@ class RowsDataClient<TRow>
    * Stringified SQL of the last count query actually issued in `'query'` mode.
    * The count query strips orderBy/limit/offset, so its SQL string changes only
    * when the WHERE/HAVING/base predicate does — never on a page turn or sort
-   * change. `#materialize` calls `afterQueryBuilt` on every main-query build, so
+   * change. `afterQueryBuilt` runs for every main-query round, so
    * this memo lets us skip re-issuing an unchanged count. `undefined` forces the
    * next build to issue (initial state, and after `refetch()` / a failed count).
    */
@@ -96,7 +96,12 @@ class RowsDataClient<TRow>
         totalRows: undefined,
         selected: [],
       },
-      { prepare: () => this.#hydrate() },
+      {
+        prepare: () => this.#hydrate(),
+        // An update answered from a table issues no main query, so its COUNT
+        // would be missing. Fixed groups (`filterStable: true`) keep theirs.
+        preaggregate: rowCount !== 'query' || options.filterStable === true,
+      },
     );
 
     this.#options = options;
@@ -453,7 +458,7 @@ class RowsDataClient<TRow>
    *
    * Only warns when the hazard is reachable: a `filterBy` Selection exists
    * (pre-aggregation is driven by it), `filterStable` was left defaulted and is
-   * not forced off by `skipSources`, the query Mosaic sees is one it could
+   * not forced off (see `BaseDataClient`), the query Mosaic sees is one it could
    * pre-aggregate (outer aggregates — never the `rowCount: 'window'` wrapper),
    * and the query has a filter-unstable shape (GROUP BY, DISTINCT or DISTINCT
    * ON, QUALIFY, window functions or PIVOT, at the top level or nested in a

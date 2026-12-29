@@ -13,9 +13,9 @@ catalog:
   '@testing-library/react': ^16.3.3
   '@types/node': ^26.6.12
   '@uwdata/flechette': ^2.9.0
-  '@uwdata/mosaic-core': ^0.36.0
-  '@uwdata/mosaic-sql': ^0.36.0
-  '@uwdata/vgplot': ^0.36.0
+  '@uwdata/mosaic-core': ^0.37.0
+  '@uwdata/mosaic-sql': ^0.37.0
+  '@uwdata/vgplot': ^0.37.0
   '@vitejs/plugin-react': ^6.3.1
   jsdom: ^31.3.0
   oxfmt: ^0.84.0

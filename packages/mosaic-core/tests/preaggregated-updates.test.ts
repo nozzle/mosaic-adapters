@@ -28,7 +28,7 @@ import {
 } from '@uwdata/mosaic-sql';
 import { describe, expect, test } from 'vitest';
 
-import { createValuesClient } from '../src/index';
+import { createRowsClient, createValuesClient } from '../src/index';
 import type { DataClientStatus, ValuesClient } from '../src/index';
 
 type Totals = { n: number };
@@ -1282,5 +1282,307 @@ describe('cancellation and clearing', () => {
     await settle(0);
     expect(client.store.state).toMatchObject({ status: 'success', values: { n: 4 } });
     client.destroy();
+  });
+});
+
+describe('clauses that change while another source is active', () => {
+  async function createTotals() {
+    const db = await createAthletesDb();
+    const filterBy = Selection.crossfilter();
+    const client = createValuesClient<Totals>({
+      coordinator: db.coordinator,
+      filterBy,
+      query: ({ where }) => Query.from('athletes').select({ n: count() }).where(where),
+    });
+    const settledOn = async (n: number) => {
+      await waitFor(() => {
+        expect(client.store.state.status).toBe('success');
+        expect(Number(client.store.state.values?.n)).toBe(n);
+      });
+    };
+    await settledOn(6);
+    return { client, filterBy, settledOn };
+  }
+
+  test('a table is built and read while other clauses are set', async () => {
+    const { client, filterBy, settledOn } = await createTotals();
+    filterBy.update(name('Ada'));
+    await settledOn(1);
+    filterBy.update(sport('run'));
+    await settledOn(0);
+    filterBy.update(sport('swim'));
+    await settledOn(1);
+    // `null`: answered from the table, not by the client's own query.
+    expect(client.store.state.settled?.query).toBeNull();
+    client.destroy();
+  });
+
+  test('a reset followed by the same source answers without the old clauses', async () => {
+    const { client, filterBy, settledOn } = await createTotals();
+    filterBy.update(name('Ada'));
+    await settledOn(1);
+    filterBy.update(sport('swim'));
+    await settledOn(1);
+    filterBy.reset();
+    await settledOn(6);
+    filterBy.update(sport('swim'));
+    await settledOn(4);
+    expect(client.store.state.settled?.query).toBeNull();
+    client.destroy();
+  });
+
+  test('a change held back between two changes from one source is not lost', async () => {
+    const { client, filterBy, settledOn } = await createTotals();
+    filterBy.update(sport('swim'));
+    await settledOn(4);
+    filterBy.update(sport('run'));
+    filterBy.update(name('Ada'));
+    filterBy.update(sport('swim'));
+    await settledOn(1);
+    expect(client.store.state.settled?.query).toBeNull();
+    client.destroy();
+  });
+
+  test('a Selection routed to both WHERE and HAVING keeps up with its clause', async () => {
+    const db = await createAthletesDb();
+    const both = Selection.crossfilter();
+    const client = createValuesClient<{ sport: string; n: number }>({
+      coordinator: db.coordinator,
+      filterBy: both,
+      havingBy: both,
+      // Overridden: Mosaic cannot pre-aggregate a filter used in HAVING.
+      filterStable: true,
+      query: ({ where, having }) =>
+        Query.from('athletes')
+          .select({ sport: 'sport', n: count() })
+          .groupby('sport')
+          .where(where)
+          .having(having),
+    });
+    for (const [value, n] of [
+      ['swim', 4],
+      ['run', 2],
+      ['swim', 4],
+    ] as const) {
+      both.update(sport(value));
+      await waitFor(() => {
+        expect(client.store.state).toMatchObject({ status: 'success', values: { sport: value } });
+        expect(Number(client.store.state.values?.n)).toBe(n);
+      });
+    }
+    client.destroy();
+  });
+});
+
+describe('queries Mosaic builds only to analyze them', () => {
+  test('activating a source sends nothing and leaves the store alone', async () => {
+    const db = await createAthletesDb();
+    const filterBy = Selection.crossfilter();
+    const client = createRowsClient({
+      coordinator: db.coordinator,
+      query: 'athletes',
+      filterBy,
+      rowCount: 'query',
+    });
+    filterBy.update(sport('swim'));
+    await waitFor(() => {
+      expect(client.store.state).toMatchObject({ status: 'success', totalRows: 4 });
+      expect(client.store.state.rows).toHaveLength(4);
+    });
+    await settle();
+    const before = client.store.state;
+    const sent = db.connectorQueries.length;
+
+    filterBy.activate(name('Ada'));
+    expect(String(client.mosaicClient.query())).not.toContain('WHERE');
+    expect(String(client.mosaicClient.query(false))).toContain('WHERE FALSE');
+    await settle();
+
+    expect(db.connectorQueries).toHaveLength(sent);
+    expect(client.store.state).toBe(before);
+    client.destroy();
+  });
+
+  test.each([1, 3])(
+    'a row count matches the rows of a grouped query (maxPendingUpdates: %i)',
+    async (maxPendingUpdates) => {
+      const db = await createAthletesDb();
+      db.coordinator.maxPendingUpdates = maxPendingUpdates;
+      const filterBy = Selection.crossfilter();
+      const client = createRowsClient({
+        coordinator: db.coordinator,
+        filterBy,
+        rowCount: 'query',
+        query: ({ where }) =>
+          Query.from('athletes').select({ name: 'name', n: count() }).groupby('name').where(where),
+      });
+      const settledOn = async (rows: number) => {
+        await waitFor(() => {
+          expect(client.store.state).toMatchObject({ status: 'success', totalRows: rows });
+          expect(client.store.state.rows).toHaveLength(rows);
+        });
+      };
+      await settledOn(6);
+      filterBy.update(sport('swim'));
+      await settledOn(4);
+      filterBy.update(sport('swim'));
+      await Promise.resolve();
+      filterBy.update(sport('run'));
+      await settledOn(2);
+      await settle();
+      await settledOn(2);
+      client.destroy();
+    },
+  );
+
+  test.each(['updateClient', 'requestQuery'])(
+    'a custom query through %s right after activating sends no row count',
+    async (method) => {
+      const db = await createAthletesDb();
+      const filterBy = Selection.crossfilter();
+      const client = createRowsClient({
+        coordinator: db.coordinator,
+        query: 'athletes',
+        filterBy,
+        rowCount: 'query',
+      });
+      filterBy.update(sport('swim'));
+      await waitFor(() => {
+        expect(client.store.state).toMatchObject({ status: 'success', totalRows: 4 });
+      });
+      await settle();
+      const { lastQuery } = client.store.state;
+      const sent = db.connectorQueries.length;
+
+      const custom = Query.from('athletes')
+        .select('*')
+        .where(sql`sport = 'run'`);
+      filterBy.activate(name('Ada'));
+      if (method === 'updateClient') {
+        await db.coordinator.updateClient(client.mosaicClient, custom);
+      } else {
+        await client.mosaicClient.requestQuery(custom);
+      }
+      await settle();
+
+      expect(db.connectorQueries).toHaveLength(sent + 1);
+      expect(client.store.state).toMatchObject({ status: 'success', totalRows: 4, lastQuery });
+      expect(client.store.state.settled?.query).toBeNull();
+      expect(client.store.state.rows).toHaveLength(2);
+      client.destroy();
+    },
+  );
+
+  test('activating a source during a custom request reads the query unfiltered', async () => {
+    const db = await createAthletesDb();
+    const filterBy = Selection.crossfilter();
+    const client = createValuesClient<Totals>({
+      coordinator: db.coordinator,
+      filterBy,
+      query: ({ where }) => Query.from('athletes').select({ n: count() }).where(where),
+    });
+    filterBy.update(name('Ada'));
+    await waitFor(() => {
+      expect(Number(client.store.state.values?.n)).toBe(1);
+    });
+    await settle();
+    let read = '';
+    const { unsubscribe } = client.store.subscribe(() => {
+      unsubscribe();
+      read = String(client.mosaicClient.query());
+    });
+    await client.mosaicClient.requestQuery(Query.from('athletes').select({ n: count() }));
+    expect(read).toBe('SELECT count(*) AS "n" FROM "athletes"');
+    client.destroy();
+  });
+
+  test("a table is built while the client's own clause is the active one", async () => {
+    const db = await createAthletesDb();
+    const filterBy = Selection.crossfilter();
+    const client = createValuesClient<Totals>({
+      coordinator: db.coordinator,
+      filterBy,
+      query: ({ where }) => Query.from('athletes').select({ n: count() }).where(where),
+    });
+    filterBy.update(name('Ada'));
+    await waitFor(() => {
+      expect(Number(client.store.state.values?.n)).toBe(1);
+    });
+    await settle();
+    const own = clausePoint('id', 1, { source: {}, clients: new Set([client.mosaicClient]) });
+    filterBy.update(own);
+    await settle();
+
+    filterBy.activate(sport('swim'));
+    expect(db.coordinator.preaggregator.entries.get(client.mosaicClient)).not.toBeNull();
+    filterBy.update(sport('run'));
+    await waitFor(() => {
+      expect(client.store.state.status).toBe('success');
+      expect(Number(client.store.state.values?.n)).toBe(0);
+    });
+    expect(client.store.state.settled?.query).toBeNull();
+    client.destroy();
+  });
+});
+
+describe("a client's own HAVING clause", () => {
+  test('keeps the other HAVING clauses when it is the active one', async () => {
+    const db = await createAthletesDb();
+    const havingBy = Selection.crossfilter();
+    const client = createRowsClient({
+      coordinator: db.coordinator,
+      havingBy,
+      query: ({ where, having }) =>
+        Query.from('athletes')
+          .select({ sport: 'sport', n: count() })
+          .groupby('sport')
+          .where(where)
+          .having(having),
+    });
+    await waitFor(() => {
+      expect(client.store.state.rows).toHaveLength(2);
+    });
+    havingBy.update(sport('swim'));
+    havingBy.update(
+      clausePoint('sport', 'run', { source: {}, clients: new Set([client.mosaicClient]) }),
+    );
+    await settle();
+    await client.refetch();
+    expect(client.store.state.rows).toMatchObject([{ sport: 'swim' }]);
+    client.destroy();
+  });
+});
+
+/** When this fails, Mosaic has fixed it: drop the note in docs/core/concepts.md. */
+describe('Selections Mosaic does not pre-aggregate correctly', () => {
+  test.each([
+    { kind: 'union', create: () => Selection.union(), stable: 0, direct: 3 },
+    {
+      kind: 'empty: true',
+      create: () => Selection.intersect({ empty: true }),
+      stable: 0,
+      direct: 1,
+    },
+  ])('$kind', async ({ kind, create, stable, direct }) => {
+    const db = await createAthletesDb();
+    for (const filterStable of [true, false]) {
+      const filterBy = create();
+      const client = createValuesClient<Totals>({
+        coordinator: db.coordinator,
+        filterBy,
+        filterStable,
+        query: ({ where }) => Query.from('athletes').select({ n: count() }).where(where),
+      });
+      await settle();
+      filterBy.update(name('Ada'));
+      await settle();
+      if (kind === 'union') {
+        filterBy.update(sport('run'));
+        await settle();
+      }
+      expect(client.store.state.status).toBe('success');
+      expect(Number(client.store.state.values?.n)).toBe(filterStable ? stable : direct);
+      client.destroy();
+    }
   });
 });

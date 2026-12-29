@@ -249,7 +249,7 @@ topology.batch(() => {
 });
 ```
 
-The query savings are the same as for `filterSet.batch()`: clients on Mosaic's own selection path go from about two rounds to one, while coalesced data clients already run one. The combined emissions skip Mosaic's pre-aggregation for that one update, for the same stale-view reason. It is not a transaction: if `fn` throws, earlier writes still apply and emit, and `fn`'s error propagates. On a destroyed topology `fn` still runs.
+The query savings are the same as for `filterSet.batch()`: clients on Mosaic's own selection path go from about two rounds to one, while coalesced data clients already run one. The combined emissions skip Mosaic's pre-aggregation for that one update, for [the same reason](./filter-set.md#several-writes-as-one-update-batch-opt-in). It is not a transaction: if `fn` throws, earlier writes still apply and emit, and `fn`'s error propagates. On a destroyed topology `fn` still runs.
 
 Only one batch can be open at a time. Inside `fn`:
 

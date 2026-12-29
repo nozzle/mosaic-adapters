@@ -24,9 +24,8 @@ export type SqlTemplateValue = Parameters<typeof sql>[1];
  * Wrap string data in `literal(value)` to get a quoted SQL string, otherwise
  * `"O'Reilly"` renders as invalid (or injectable) SQL.
  *
- * TEMPORARY: `sql` is typed to take a `TemplateStringsArray`, so a programmatic
- * call needs a cast. This wrapper is removed once mosaic-sql ships a typed
- * entry point for it.
+ * TEMPORARY: since Mosaic 0.37 `sql` accepts such parts itself, as
+ * `sql(strings, ...values)`. This wrapper only adds the argument checks.
  *
  * @example
  * ```ts

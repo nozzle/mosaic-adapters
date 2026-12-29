@@ -7,7 +7,7 @@ import type { FilterExpr, SelectQuery } from '@uwdata/mosaic-sql';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import type { MockInstance } from 'vitest';
 
-import { createRowsClient, createValuesClient, toResultRows } from '../src/index';
+import { createRowsClient, createValuesClient } from '../src/index';
 
 interface AthleteRow {
   id: number;
@@ -708,32 +708,29 @@ class LightestTwoClient extends MosaicClient {
 }
 
 describe('nested top-k under pre-aggregation', () => {
-  // Pins an upstream Mosaic optimizer limitation: pre-aggregation lifts the
-  // active predicate out of the subquery, materializes the top k of the
-  // unfiltered rows and re-filters them, and filtering does not commute with
-  // ORDER BY … LIMIT. If this test fails because the results now agree,
-  // upstream has fixed it: revisit the docs/core/rows-client.md note.
-  test('upstream limitation: the pre-aggregated result differs from the direct query', async () => {
+  // Filtering does not commute with ORDER BY … LIMIT, so a table of the
+  // unfiltered top k cannot answer a filtered one.
+  test('Mosaic uses the standard query, so the default filterStable is correct', async () => {
     const selection = Selection.crossfilter();
     const clause = clausePoint('sport', 'swim', { source: {} });
     const client = new LightestTwoClient(selection);
+    expect(db.coordinator.preaggregator.request(client, selection, clause)).toBeNull();
 
-    const info = db.coordinator.preaggregator.request(client, selection, clause);
-    if (info === null || !('create' in info)) {
-      throw new Error(`expected pre-aggregation info, received ${String(info)}`);
-    }
-    await info.result;
-
-    const optimized = toResultRows(
-      await db.coordinator.query(info.query(clause), { cache: false }),
-    );
-    const direct = toResultRows(
-      await db.coordinator.query(client.query(clause.predicate ?? []), { cache: false }),
-    );
-    // The two lightest swimmers weigh 130 together; the two lightest athletes
-    // overall include only one swimmer.
-    expect(direct.map((row) => Number(row.total))).toEqual([130]);
-    expect(optimized.map((row) => Number(row.total))).toEqual([60]);
+    const $page = Selection.crossfilter();
+    const widget = createValuesClient<{ total: unknown }>({
+      coordinator: db.coordinator,
+      filterBy: $page,
+      query: ({ where }) => lightestTwoTotal(where),
+    });
+    await waitFor(() => {
+      expect(widget.store.state.status).toBe('success');
+    });
+    $page.update(clause);
+    // The two lightest swimmers weigh 130 together.
+    await waitFor(() => {
+      expect(Number(widget.store.state.values?.total)).toBe(130);
+    });
+    widget.destroy();
   });
 
   test('filterStable: false returns the direct result on a selection update', async () => {
